@@ -28,6 +28,15 @@ const testQuestions = [
 ];
 
 async function testVectorSearch() {
+  // Tests must search only the explicitly selected workspace.
+  const businessId = process.env.BUSINESS_ID?.trim();
+
+  if (!businessId) {
+    throw new Error(
+      "Set BUSINESS_ID to the workspace whose knowledge vectors you want to test."
+    );
+  }
+
   const url = process.env.QDRANT_URL;
   const apiKey = process.env.QDRANT_API_KEY;
 
@@ -63,6 +72,14 @@ async function testVectorSearch() {
 
       const results = await client.query(COLLECTION_NAME, {
         query: vector,
+        filter: {
+          must: [
+            {
+              key: "business_id",
+              match: { value: businessId },
+            },
+          ],
+        },
         limit: 3,
         with_payload: true,
       });

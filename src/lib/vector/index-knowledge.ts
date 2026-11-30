@@ -69,6 +69,16 @@ function chunkPolicy(
 }
 
 async function indexKnowledge() {
+  // Demo policies must only be indexed into an explicitly designated
+  // demo workspace, never into an arbitrary customer's workspace.
+  const demoBusinessId = process.env.DEMO_BUSINESS_ID?.trim();
+
+  if (!demoBusinessId) {
+    throw new Error(
+      "Set DEMO_BUSINESS_ID to the dedicated demo workspace before indexing demo policies."
+    );
+  }
+
   const url = process.env.QDRANT_URL;
   const apiKey = process.env.QDRANT_API_KEY;
 
@@ -86,7 +96,8 @@ async function indexKnowledge() {
     | undefined;
 
   try {
-    console.log("Preparing support policy chunks...");
+    console.log("Preparing demo-only support policy chunks...");
+    console.log("Demo workspace:", demoBusinessId);
 
     const chunks = policyDocuments.flatMap(chunkPolicy);
 
@@ -124,9 +135,12 @@ async function indexKnowledge() {
       }
 
       points.push({
-        id: toUuid(chunk.id),
+        // Include the workspace in the point ID to prevent collisions
+        // between identical policy IDs belonging to different businesses.
+        id: toUuid(`${demoBusinessId}:${chunk.id}`),
         vector,
         payload: {
+          business_id: demoBusinessId,
           policyId: chunk.policyId,
           title: chunk.title,
           category: chunk.category,

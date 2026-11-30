@@ -1,3 +1,4 @@
+import { createClient } from "@/lib/supabase/server";
 
 import {
   runSupportAgent,
@@ -58,6 +59,45 @@ function readConversationState(value: unknown): AgentConversationState {
 }
 
 export async function POST(request: Request) {
+  // Verify the current Supabase session on the server.
+  const supabase = await createClient();
+
+  const {
+    data: { user },
+    error: authError,
+  } = await supabase.auth.getUser();
+
+  if (authError || !user) {
+    return Response.json(
+      { error: "Authentication required." },
+      { status: 401 }
+    );
+  }
+
+  // Confirm that this user belongs to a business workspace.
+  const { data: membership, error: membershipError } = await supabase
+    .from("business_members")
+    .select("business_id")
+    .eq("user_id", user.id)
+    .limit(1)
+    .maybeSingle();
+
+  if (membershipError) {
+    console.error("Chat membership verification failed:", membershipError.code);
+
+    return Response.json(
+      { error: "Unable to verify workspace access." },
+      { status: 500 }
+    );
+  }
+
+  if (!membership) {
+    return Response.json(
+      { error: "A business workspace is required to use chat." },
+      { status: 403 }
+    );
+  }
+
   let body: {
     question?: unknown;
     conversationState?: unknown;
@@ -105,7 +145,9 @@ export async function POST(request: Request) {
       try {
         const result = await runSupportAgent(
           question.trim(),
-          (event) => {
+          {
+            businessId: membership.business_id,
+            onEvent: (event) => {
             const timestamp = new Date().toISOString();
 
             trace.push({
@@ -118,8 +160,9 @@ export async function POST(request: Request) {
               event,
               timestamp,
             });
-          },
-          conversationState
+            },
+            conversationState,
+          }
         );
 
         const latencyMs = Date.now() - startTime;

@@ -271,3 +271,66 @@ export async function escalateToHuman(
     escalation,
   };
 }
+
+/**
+ * Contract status returned by the mock contract verification tool.
+ */
+export type ContractStatus = {
+  customerId: string;
+  status: "active" | "expired" | "terminated";
+  contractType: "monthly" | "annual";
+  renewalDate: string | null;
+};
+
+// ----------------------------------
+// CONTRACT DATABASE (MOCK)
+// ----------------------------------
+
+/**
+ * Simulated customer contracts.
+ * These records are for assessment demonstrations only.
+ */
+const contracts: ContractStatus[] = [
+  {
+    customerId: "CUS-1001",
+    status: "active",
+    contractType: "annual",
+    renewalDate: "2027-06-30",
+  },
+  {
+    customerId: "CUS-1002",
+    status: "expired",
+    contractType: "monthly",
+    renewalDate: null,
+  },
+];
+
+// ----------------------------------
+// CONTRACT STATUS TOOL
+// ----------------------------------
+
+/**
+ * Retrieves a customer's contract status.
+ *
+ * This tool provides contract information only.
+ * It does not modify or renew contracts.
+ */
+export async function getContractStatus(customerId: string) {
+  const contract = contracts.find(
+    (item) => item.customerId === customerId
+  );
+
+  if (!contract) {
+    return {
+      success: false,
+      message: "No contract found for this customer.",
+      contract: null,
+    };
+  }
+
+  return {
+    success: true,
+    message: "Contract status retrieved successfully.",
+    contract,
+  };
+}

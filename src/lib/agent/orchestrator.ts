@@ -52,11 +52,28 @@ const MINIMUM_SIMILARITY_SCORE = 0.15;
  * verifies customer identity, retrieves policies, runs support tools,
  * and escalates requests when necessary.
  */
+export type AgentOptions = {
+  /** The authenticated business workspace owning this conversation. */
+  businessId: string;
+  onEvent?: (event: string) => void;
+  conversationState?: AgentConversationState;
+  /** Optional isolated search implementation used by automated tests. */
+  searchPolicies?: typeof searchKnowledgeBase;
+};
+
 export async function runSupportAgent(
   question: string,
-  onEvent?: (event: string) => void,
-  conversationState?: AgentConversationState
+  options: AgentOptions
 ): Promise<AgentResult> {
+  const businessId = options.businessId.trim();
+
+  if (!businessId) {
+    throw new Error("A business workspace ID is required.");
+  }
+
+  const onEvent = options.onEvent;
+  const conversationState = options.conversationState;
+  const searchPolicies = options.searchPolicies ?? searchKnowledgeBase;
   const events: AgentEvent[] = [];
   let toolsUsed = 0;
 
@@ -504,7 +521,7 @@ escalationCreatedThisTurn = escalation.success;
 
     toolsUsed++;
 
-    const policyResults = await searchKnowledgeBase(question, 3);
+    const policyResults = await searchPolicies(question, businessId, 3);
     const policy = policyResults[0];
     const relevanceScore = policy?.score ?? 0;
 

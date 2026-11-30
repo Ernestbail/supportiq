@@ -1,15 +1,7 @@
-
 import { QdrantClient } from "@qdrant/js-client-rest";
-import { env, pipeline } from "@huggingface/transformers";
-
-// Vercel serverless functions must use a writable directory.
-env.cacheDir = process.env.VERCEL
-  ? "/tmp/supportiq-hf-cache"
-  : ".cache";
+import { generateEmbedding } from "./embeddings";
 
 const COLLECTION_NAME = "supportiq_knowledge";
-const MODEL_NAME = "onnx-community/all-MiniLM-L6-v2-ONNX";
-const VECTOR_SIZE = 384;
 
 type PolicyCategory =
   | "refund"
@@ -18,6 +10,7 @@ type PolicyCategory =
   | "technical";
 
 type PolicyPayload = {
+  business_id: string;
   policyId: string;
   title: string;
   category: PolicyCategory;
@@ -34,28 +27,16 @@ export type PolicySearchMatch = {
   score: number;
 };
 
-type EmbeddingOutput = {
-  dims: number[];
-  data: ArrayLike<number>;
-};
-
-type EmbeddingExtractor = (
-  text: string,
-  options: {
-    pooling: "mean";
-    normalize: true;
-  }
-) => Promise<EmbeddingOutput>;
-
-let extractorPromise: Promise<EmbeddingExtractor> | null = null;
-
+/**
+ * Creates a Qdrant client using the server-side environment variables.
+ */
 function getQdrantClient() {
   const url = process.env.QDRANT_URL;
   const apiKey = process.env.QDRANT_API_KEY;
 
   if (!url || !apiKey) {
     throw new Error(
-      "Qdrant configuration is missing. Check QDRANT_URL and QDRANT_API_KEY."
+      "Qdrant configuration is missing. Check QDRANT_URL and QDRANT_API_KEY.",
     );
   }
 
@@ -65,63 +46,82 @@ function getQdrantClient() {
   });
 }
 
-async function getEmbeddingExtractor(): Promise<EmbeddingExtractor> {
-  if (!extractorPromise) {
-    extractorPromise = pipeline(
-      "feature-extraction",
-      MODEL_NAME
-    ) as unknown as Promise<EmbeddingExtractor>;
-  }
-
-  return extractorPromise;
-}
-
+/**
+ * Searches the authenticated business workspace's knowledge base.
+ *
+ * Every search is restricted by business_id to prevent one business
+ * from retrieving another business's knowledge.
+ */
 export async function searchKnowledgeBase(
   question: string,
-  limit = 3
+  businessId: string,
+  limit = 3,
 ): Promise<PolicySearchMatch[]> {
+  const cleanedBusinessId = businessId.trim();
+
+  // Never perform an unscoped knowledge search.
+  if (!cleanedBusinessId) {
+    throw new Error("A business ID is required for knowledge retrieval.");
+  }
+
   const cleanedQuestion = question.trim();
 
   if (!cleanedQuestion) {
     return [];
   }
 
-  const extractor = await getEmbeddingExtractor();
-
-  const output = await extractor(cleanedQuestion, {
-    pooling: "mean",
-    normalize: true,
-  });
-
-  if (output.dims[1] !== VECTOR_SIZE) {
-    throw new Error(
-      `Expected ${VECTOR_SIZE} embedding dimensions, received ${output.dims[1]}.`
-    );
+  if (!Number.isInteger(limit) || limit < 1 || limit > 20) {
+    throw new Error("Search limit must be an integer between 1 and 20.");
   }
 
-  const vector: number[] = Array.from(
-    output.data,
-    (value) => Number(value)
-  );
+  // Use the shared embedding implementation for consistent vectors.
+  const vector = await generateEmbedding(cleanedQuestion);
 
   const client = getQdrantClient();
 
   const results = await client.query(COLLECTION_NAME, {
     query: vector,
+    filter: {
+      must: [
+        {
+          key: "business_id",
+          match: { value: cleanedBusinessId },
+        },
+      ],
+    },
     limit,
     with_payload: true,
   });
 
-  return results.points.map((point) => {
-    const payload = point.payload as unknown as PolicyPayload;
+  return results.points.flatMap((point) => {
+    const payload = point.payload as unknown as
+      | PolicyPayload
+      | null;
 
-    return {
-      policyId: payload.policyId,
-      title: payload.title,
-      category: payload.category,
-      content: payload.content,
-      chunkIndex: payload.chunkIndex,
-      score: point.score,
-    };
+    // Ignore incomplete or incorrectly scoped vector records.
+    if (
+      !payload ||
+      payload.business_id !== cleanedBusinessId ||
+      typeof payload.policyId !== "string" ||
+      typeof payload.title !== "string" ||
+      typeof payload.content !== "string" ||
+      !Number.isInteger(payload.chunkIndex) ||
+      !["refund", "account", "subscription", "technical"].includes(
+        payload.category,
+      )
+    ) {
+      return [];
+    }
+
+    return [
+      {
+        policyId: payload.policyId,
+        title: payload.title,
+        category: payload.category,
+        content: payload.content,
+        chunkIndex: payload.chunkIndex,
+        score: point.score,
+      },
+    ];
   });
 }
