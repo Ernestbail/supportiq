@@ -187,11 +187,11 @@ export async function POST(request: Request) {
 
   // Never trust file size or MIME information supplied by the browser.
   if (
-    storedFile.bucketId !== BUCKET_NAME ||
-    storedFile.name !== fileName ||
-    storedFile.size !== sizeBytes ||
-    storedFile.contentType !== mimeType
-  ) {
+  storedFile.bucketId !== BUCKET_NAME ||
+  storedFile.name !== storagePath ||
+  storedFile.size !== sizeBytes ||
+  storedFile.contentType !== mimeType
+) {
     return NextResponse.json(
       {
         error:
