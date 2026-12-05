@@ -1,14 +1,17 @@
 import type { NextConfig } from "next";
 
+const onnxRuntimeDependencies = [
+  "./node_modules/onnxruntime-node/**/*",
+  "./node_modules/onnxruntime-common/**/*",
+];
+
 const nextConfig: NextConfig = {
   cacheComponents: true,
   partialPrefetching: true,
 
   outputFileTracingIncludes: {
-    "/api/chat": [
-      "./node_modules/onnxruntime-node/**/*",
-      "./node_modules/onnxruntime-common/**/*",
-    ],
+    "/api/chat": onnxRuntimeDependencies,
+    "/api/knowledge/process": onnxRuntimeDependencies,
   },
 
   turbopack: {

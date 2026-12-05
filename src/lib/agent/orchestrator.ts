@@ -1,5 +1,7 @@
 
 import { searchKnowledgeBase } from "../vector/vector-search";
+import { searchBusinessKnowledge } from "../vector/search-business-knowledge";
+import { generateKnowledgeAnswer } from "../ai/openai-client";
 
 import {
   verifyCustomer,
@@ -59,6 +61,8 @@ export type AgentOptions = {
   conversationState?: AgentConversationState;
   /** Optional isolated search implementation used by automated tests. */
   searchPolicies?: typeof searchKnowledgeBase;
+  /** Optional business-document search implementation used by automated tests. */
+  searchBusinessDocuments?: typeof searchBusinessKnowledge;
 };
 
 export async function runSupportAgent(
@@ -74,6 +78,8 @@ export async function runSupportAgent(
   const onEvent = options.onEvent;
   const conversationState = options.conversationState;
   const searchPolicies = options.searchPolicies ?? searchKnowledgeBase;
+  const searchBusinessDocuments =
+    options.searchBusinessDocuments ?? searchBusinessKnowledge;
   const events: AgentEvent[] = [];
   let toolsUsed = 0;
 
@@ -100,13 +106,29 @@ export async function runSupportAgent(
   const orderMatch = question.match(/ORD-\d+/i);
   const orderId = orderMatch?.[0].toUpperCase();
 
+  // Keep questions about the business's refund policy separate from
+  // requests to process or check an individual customer's refund.
+  const isRefundPolicyQuestion =
+    /\b(refund policy|return policy|how do refunds work|do you offer refunds)\b/i.test(
+      question
+    );
+
   // Recognize refund requests and follow-up order numbers.
   const isRefund =
-    /\brefund\b|\bmoney back\b|\breturn payment\b|\breimbursement\b|\bmoney returned\b/i.test(
+    !isRefundPolicyQuestion &&
+    (/\brefund\b|\bmoney back\b|\breturn payment\b|\breimbursement\b|\bmoney returned\b/i.test(
       question
-    ) || (currentState.pendingRefund && Boolean(orderId));
+    ) || (currentState.pendingRefund && Boolean(orderId)));
+
+  // Distinguish questions about the business's offerings from questions
+  // about an individual customer's existing subscription.
+  const isBusinessOfferingQuestion =
+    /\b(what|which|do you|does your business|can you|tell me about|list|show me|how much|how many)\b.{0,80}\b(services?|treatments?|products?|packages?|plans?|pricing|prices?|costs?|fees?)\b|\b(services?|treatments?|products?|packages?|plans?|pricing|prices?|costs?|fees?)\b.{0,60}\b(offer|available|provide|cost|price|pricing)\b/i.test(
+      question
+    );
 
   const isSubscription =
+    !isBusinessOfferingQuestion &&
     /\bsubscription\b|\bplan\b|\bmonthly price\b|\bupgrade\b|\bdowngrade\b|\bbilling\b|\bbilled\b|\bcharged every month\b|\bmonthly charge\b/i.test(
       question
     );
@@ -417,19 +439,58 @@ escalationCreatedThisTurn = escalation.success;
       };
     }
 
-    // Step 6: Clarify messages that do not identify a support topic.
-    if (
-      !isRefund &&
-      !isSubscription &&
-      !isTechnical &&
-      !isAccountQuestion
-    ) {
-      addEvent("No supported intent detected");
-      addEvent("Requesting clarification");
+    // Step 6: Answer general business questions from this workspace's
+    // uploaded documents. Sensitive customer actions continue through the
+    // existing verification and support workflows below.
+    const isGeneralBusinessQuestion =
+      isBusinessOfferingQuestion ||
+      (!isRefund &&
+        !isSubscription &&
+        !isTechnical &&
+        !isAccountQuestion);
+
+    if (isGeneralBusinessQuestion) {
+      addEvent("Searching uploaded business knowledge...");
+      toolsUsed++;
+
+      const knowledgeResults = await searchBusinessDocuments(
+        question,
+        businessId,
+        5
+      );
+
+      const relevantKnowledge = knowledgeResults.filter(
+        (item) => item.score >= MINIMUM_SIMILARITY_SCORE
+      );
+
+      if (relevantKnowledge.length === 0) {
+        addEvent("No sufficiently relevant business information found");
+
+        return {
+          answer:
+            "I don't have enough verified business information to answer that confidently. Please contact the business directly for assistance.",
+          events,
+          escalated: false,
+          toolsUsed,
+          conversationState: currentState,
+        };
+      }
+
+      addEvent(
+        `Retrieved ${relevantKnowledge.length} relevant business knowledge chunks`
+      );
+      addEvent("Generating business-specific AI response...");
+      toolsUsed++;
+
+      const aiResult = await generateKnowledgeAnswer(
+        question,
+        relevantKnowledge
+      );
+
+      addEvent(`AI response generated using ${aiResult.model}`);
 
       return {
-        answer:
-          "I'd be happy to help! Are you asking about a refund, your subscription, account access, or a technical problem?",
+        answer: aiResult.answer,
         events,
         escalated: false,
         toolsUsed,
@@ -738,8 +799,54 @@ escalationCreatedThisTurn = escalation.success;
   } catch (error) {
     // Log unexpected errors for developer investigation while returning
     // a safe message that does not expose internal implementation details.
-    console.error("SupportIQ agent error:", error);
+  const details = error as {
+  status?: number;
+  statusText?: string;
+  url?: string;
+  data?: unknown;
+};
 
+console.error("SupportIQ agent error details:", {
+  name: error instanceof Error ? error.name : "UnknownError",
+  message: error instanceof Error ? error.message : String(error),
+  status: details.status,
+  statusText: details.statusText,
+  url: details.url,
+});
+
+console.error(
+  "Qdrant error response body:",
+  JSON.stringify(details.data, null, 2)
+);
+
+console.error("SupportIQ agent error details:", {
+  name: error instanceof Error ? error.name : "UnknownError",
+  message: error instanceof Error ? error.message : String(error),
+  status: details.status,
+  statusText: details.statusText,
+  url: details.url,
+});
+
+console.error(
+  "Qdrant error response body:",
+  JSON.stringify(details.data, null, 2)
+);
+
+console.error(
+  "SupportIQ agent error:",
+  error instanceof Error
+    ? `${error.name}: ${error.message}\n${error.stack ?? ""}`
+    : String(error)
+);
+
+console.error(
+  "SupportIQ agent error properties:",
+  error instanceof Error
+    ? Object.getOwnPropertyNames(error)
+    : "Not a standard Error"
+);
+
+console.dir(error, { depth: 6 });
     addEvent("Agent encountered an unexpected error");
     addEvent("Using safe fallback response");
 

@@ -2,6 +2,8 @@
 "use client";
 
 import { useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import KnowledgeBaseClient from "./knowledge-base-client";
 
 type Message = {
@@ -586,13 +588,41 @@ export default function Home({
                       }`}
                     >
                       <div
-                        className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-6 ${
+                        className={`min-w-0 max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-6 ${
                           message.role === "user"
                             ? "bg-blue-600 text-white"
                             : "border border-slate-700 bg-slate-800 text-slate-200"
                         }`}
                       >
-                        {message.content}
+                        <ReactMarkdown
+  remarkPlugins={[remarkGfm]}
+  components={{
+    a: ({ href, children }) => (
+      <a
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="break-all text-blue-400 underline hover:text-blue-300"
+      >
+        {children}
+      </a>
+    ),
+    p: ({ children }) => (
+      <p className="mb-2 last:mb-0 break-words">{children}</p>
+    ),
+    ul: ({ children }) => (
+      <ul className="mb-2 list-disc space-y-1 pl-5">{children}</ul>
+    ),
+    ol: ({ children }) => (
+      <ol className="mb-2 list-decimal space-y-1 pl-5">{children}</ol>
+    ),
+    strong: ({ children }) => (
+      <strong className="font-semibold text-white">{children}</strong>
+    ),
+  }}
+>
+  {message.content}
+</ReactMarkdown>
                       </div>
                     </div>
                   ))}

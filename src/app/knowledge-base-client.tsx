@@ -160,8 +160,33 @@ export default function KnowledgeBaseClient({
         throw new Error(completion.error ?? "Document registration failed.");
       }
 
-      setMessage("Document uploaded successfully.");
+     
+      // Start document processing after successful registration.
+      setMessage("Processing document and generating embeddings...");
+
+      const processingResponse = await fetch("/api/knowledge/process", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          businessId,
+          documentId: authorization.documentId,
+        }),
+      });
+
+      const processing = await processingResponse.json();
+
+      if (!processingResponse.ok) {
+        throw new Error(
+          processing.error ?? "Document processing failed."
+        );
+      }
+
+      setMessage(
+        `Document processed successfully. ${processing.indexedChunks} chunks indexed.`
+      );
+
       await loadDocuments();
+
     } catch (uploadError) {
       setError(
         uploadError instanceof Error
