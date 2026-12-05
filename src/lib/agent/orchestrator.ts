@@ -57,6 +57,7 @@ const MINIMUM_SIMILARITY_SCORE = 0.15;
 export type AgentOptions = {
   /** The authenticated business workspace owning this conversation. */
   businessId: string;
+  businessName?: string;
   onEvent?: (event: string) => void;
   conversationState?: AgentConversationState;
   /** Optional isolated search implementation used by automated tests. */
@@ -171,7 +172,7 @@ export async function runSupportAgent(
 
       return {
         answer:
-          "Hello! Welcome to SupportIQ. How can I help you today? I can assist with refunds, subscriptions, account questions, and technical support.",
+        `Hello! Welcome to ${options.businessName?.trim() || "our business"}. How can I help you today?`,
         events,
         escalated: false,
         toolsUsed,

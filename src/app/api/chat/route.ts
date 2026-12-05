@@ -1,3 +1,4 @@
+
 import { createClient } from "@/lib/supabase/server";
 
 import {
@@ -83,7 +84,10 @@ export async function POST(request: Request) {
     .maybeSingle();
 
   if (membershipError) {
-    console.error("Chat membership verification failed:", membershipError.code);
+    console.error(
+      "Chat membership verification failed:",
+      membershipError.code
+    );
 
     return Response.json(
       { error: "Unable to verify workspace access." },
@@ -95,6 +99,22 @@ export async function POST(request: Request) {
     return Response.json(
       { error: "A business workspace is required to use chat." },
       { status: 403 }
+    );
+  }
+
+  // Retrieve the business name using the authenticated user's workspace.
+  const { data: business, error: businessError } = await supabase
+    .from("businesses")
+    .select("name")
+    .eq("id", membership.business_id)
+    .single();
+
+  if (businessError || !business) {
+    console.error("Business lookup failed:", businessError?.code);
+
+    return Response.json(
+      { error: "Unable to retrieve business information." },
+      { status: 500 }
     );
   }
 
@@ -147,20 +167,23 @@ export async function POST(request: Request) {
           question.trim(),
           {
             businessId: membership.business_id,
+            businessName: business.name,
+
             onEvent: (event) => {
-            const timestamp = new Date().toISOString();
+              const timestamp = new Date().toISOString();
 
-            trace.push({
-              timestamp,
-              event,
-            });
+              trace.push({
+                timestamp,
+                event,
+              });
 
-            send({
-              type: "event",
-              event,
-              timestamp,
-            });
+              send({
+                type: "event",
+                event,
+                timestamp,
+              });
             },
+
             conversationState,
           }
         );
