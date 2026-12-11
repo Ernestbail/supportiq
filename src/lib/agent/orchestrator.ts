@@ -1,6 +1,7 @@
 
 import { searchKnowledgeBase } from "../vector/vector-search";
 import { searchBusinessKnowledge } from "../vector/search-business-knowledge";
+import { searchPublishedKnowledge } from "../vector/search-published-knowledge";
 import { generateKnowledgeAnswer } from "../ai/openai-client";
 
 import {
@@ -64,6 +65,7 @@ export type AgentOptions = {
   searchPolicies?: typeof searchKnowledgeBase;
   /** Optional business-document search implementation used by automated tests. */
   searchBusinessDocuments?: typeof searchBusinessKnowledge;
+  searchPublishedBusinessKnowledge?: typeof searchPublishedKnowledge;
 };
 
 export async function runSupportAgent(
@@ -79,8 +81,8 @@ export async function runSupportAgent(
   const onEvent = options.onEvent;
   const conversationState = options.conversationState;
   const searchPolicies = options.searchPolicies ?? searchKnowledgeBase;
-  const searchBusinessDocuments =
-    options.searchBusinessDocuments ?? searchBusinessKnowledge;
+  const searchBusinessDocuments = options.searchBusinessDocuments ?? searchBusinessKnowledge;
+  const searchPublishedBusinessKnowledge = options.searchPublishedBusinessKnowledge ?? searchPublishedKnowledge;
   const events: AgentEvent[] = [];
   let toolsUsed = 0;
 
@@ -107,11 +109,21 @@ export async function runSupportAgent(
   const orderMatch = question.match(/ORD-\d+/i);
   const orderId = orderMatch?.[0].toUpperCase();
 
-  // Keep questions about the business's refund policy separate from
-  // requests to process or check an individual customer's refund.
+  // Distinguish refund policy questions from individual refund requests.
+  const mentionsRefund = /\brefunds?\b|\breturns?\b/i.test(question);
+
+  const isRefundStatusQuestion =
+    /\b(refunds?|returns?)\b.{0,30}\b(status|update)\b/i.test(question) ||
+    /\b(status|update)\b.{0,30}\b(refunds?|returns?)\b/i.test(question);
+
   const isRefundPolicyQuestion =
-    /\b(refund policy|return policy|how do refunds work|do you offer refunds)\b/i.test(
-      question
+    mentionsRefund &&
+    !isRefundStatusQuestion &&
+    (
+      /\b(policy|policies|polkicy|terms|rules|procedure)\b/i.test(question) ||
+      /\b(offer|offers|provide|provides|accept|accepts|allow|allows)\b.{0,60}\b(refund|refunds|return|returns)\b/i.test(question) ||
+      /\b(what|explain|describe|tell me|check)\b.{0,60}\b(refund|refunds|return|returns)\b/i.test(question) ||
+      /\b(refund|refunds|return|returns)\b.{0,60}\b(policy|policies|polkicy|terms|rules|procedure|check|explain)\b/i.test(question)
     );
 
   // Recognize refund requests and follow-up order numbers.
@@ -226,17 +238,24 @@ export async function runSupportAgent(
     const hasRefundHistory = currentState.refundOutcomes.length > 0;
 
     const isRefundFollowUp =
+      !isRefundPolicyQuestion &&
       (
-        /\b(why|explain|reason|what happened|status|update)\b/i.test(
-          normalizedQuestion
-        ) &&
-        /\b(refund|order|denied|approved|rejected)\b/i.test(
-          normalizedQuestion
+        (
+          /\b(why|explain|reason|what happened|status|update)\b/i.test(
+            normalizedQuestion
+          ) &&
+          /\b(refund|order|denied|approved|rejected)\b/i.test(
+            normalizedQuestion
+          )
+        ) ||
+        (
+          isRefundAppeal &&
+          (
+            hasRefundHistory ||
+            /\b(refund|order|decision)\b/i.test(normalizedQuestion)
+          )
         )
-      ) ||
-      (isRefundAppeal &&
-        (hasRefundHistory ||
-          /\b(refund|order|decision)\b/i.test(normalizedQuestion)));
+      );
 
     if (isRefundFollowUp) {
       const requestedOrder = orderId;
@@ -451,18 +470,28 @@ escalationCreatedThisTurn = escalation.success;
         !isAccountQuestion);
 
     if (isGeneralBusinessQuestion) {
-      addEvent("Searching uploaded business knowledge...");
+      addEvent("Searching published knowledge and uploaded business documents...");
       toolsUsed++;
 
-      const knowledgeResults = await searchBusinessDocuments(
-        question,
-        businessId,
-        5
-      );
+      const [uploadedKnowledge, publishedKnowledge] = await Promise.all([
+        searchBusinessDocuments(question, businessId, 5),
+        searchPublishedBusinessKnowledge(question, businessId, 5),
+      ]);
 
-      const relevantKnowledge = knowledgeResults.filter(
-        (item) => item.score >= MINIMUM_SIMILARITY_SCORE
-      );
+      const publishedMatches = publishedKnowledge.map((item) => ({
+        documentId: `published:${item.versionId}`,
+        title: item.title,
+        content: item.content,
+        chunkIndex: item.chunkIndex,
+        score: item.score,
+      }));
+
+      const knowledgeResults = [...uploadedKnowledge, ...publishedMatches];
+
+      const relevantKnowledge = knowledgeResults
+        .filter((item) => item.score >= MINIMUM_SIMILARITY_SCORE)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 5);
 
       if (relevantKnowledge.length === 0) {
         addEvent("No sufficiently relevant business information found");

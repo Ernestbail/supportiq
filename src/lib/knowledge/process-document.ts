@@ -1,13 +1,13 @@
-
 import "server-only";
 
 import { createAdminClient } from "@/lib/supabase/admin";
+import { generateKnowledgeDraftArticles } from "@/lib/ai/openai-client";
 import { extractDocumentText } from "./extract-document";
-import { indexBusinessDocument } from "@/lib/vector/index-document";
 
 const STORAGE_BUCKET = "business-knowledge";
 
 export type ProcessDocumentInput = {
+  createdBy: string;
   businessId: string;
   documentId: string;
   fileName: string;
@@ -18,11 +18,9 @@ export type ProcessDocumentInput = {
 
 export async function processDocument(
   input: ProcessDocumentInput
-): Promise<{ indexedChunks: number }> {
+): Promise<{ draftArticles: number }> {
   const supabase = createAdminClient();
 
-  // Atomically claim documents that are uploaded or eligible for retry.
-  // This prevents two requests from processing the same document together.
   const { data: claimedDocument, error: claimError } = await supabase
     .from("business_documents")
     .update({
@@ -31,7 +29,7 @@ export async function processDocument(
     })
     .eq("id", input.documentId)
     .eq("business_id", input.businessId)
-    .in("status", ["uploaded", "failed"])
+    .in("status", ["uploaded", "failed", "ready"])
     .select("id")
     .maybeSingle();
 
@@ -46,7 +44,6 @@ export async function processDocument(
   }
 
   try {
-    // Download the document from the private Supabase Storage bucket.
     const { data: file, error: downloadError } = await supabase.storage
       .from(STORAGE_BUCKET)
       .download(input.storagePath);
@@ -55,10 +52,8 @@ export async function processDocument(
       throw new Error("Could not download the document from storage.");
     }
 
-    // Convert the downloaded file into bytes for the extraction utility.
     const fileBytes = new Uint8Array(await file.arrayBuffer());
 
-    // Extract readable text from PDF, DOCX, TXT, or Markdown.
     const extractedText = await extractDocumentText(
       fileBytes,
       input.mimeType
@@ -68,19 +63,125 @@ export async function processDocument(
       throw new Error("No readable text was found in this document.");
     }
 
-    // Generate embeddings and save the document chunks in Qdrant.
-    const result = await indexBusinessDocument({
-      businessId: input.businessId,
-      documentId: input.documentId,
-      fileName: input.fileName,
-      text: extractedText,
-    });
+    const articles = await generateKnowledgeDraftArticles(
+      input.fileName,
+      extractedText
+    );
 
-    if (result.indexedChunks === 0) {
-      throw new Error("No document chunks were indexed.");
+    if (articles.length === 0) {
+      throw new Error(
+        "The document did not contain enough information to create knowledge articles."
+      );
     }
 
-    // Confirm the database actually changed the document to ready.
+    let savedArticles = 0;
+
+    for (const article of articles) {
+      const title = article.title.trim();
+      const content = article.content.trim();
+
+      if (!title || !content || !article.itemKey.trim()) {
+        continue;
+      }
+
+      const itemKey = `${input.documentId}-${article.itemKey
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "")
+        .slice(0, 100)}`;
+
+      const { data: item, error: itemError } = await supabase
+        .from("business_knowledge_items")
+        .upsert(
+          {
+            business_id: input.businessId,
+            created_by: input.createdBy,
+            item_key: itemKey,
+            category: article.category,
+            title,
+            description: article.description.trim(),
+          },
+          { onConflict: "business_id,item_key" }
+        )
+        .select("id")
+        .single();
+
+      if (itemError || !item) {
+        console.error("Knowledge article upsert failed:", itemError);
+        const details = itemError
+          ? [itemError.message, itemError.details, itemError.hint, itemError.code]
+              .filter(Boolean)
+              .join(" | ")
+          : "Supabase returned no article record.";
+        throw new Error(`Could not save a knowledge article: ${details}`);
+      }
+
+      // Avoid creating the same draft again if processing is retried.
+      const { data: existingDraft, error: existingError } = await supabase
+        .from("business_knowledge_versions")
+        .select("id")
+        .eq("item_id", item.id)
+        .eq("business_id", input.businessId)
+        .eq("source_document_id", input.documentId)
+        .eq("status", "draft")
+        .maybeSingle();
+
+      if (existingError) {
+        throw new Error("Could not check for an existing draft article.");
+      }
+
+      if (existingDraft) {
+        savedArticles += 1;
+        continue;
+      }
+
+      const { data: latestVersion, error: versionError } = await supabase
+        .from("business_knowledge_versions")
+        .select("version_number")
+        .eq("item_id", item.id)
+        .eq("business_id", input.businessId)
+        .order("version_number", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (versionError) {
+        throw new Error("Could not determine the article version number.");
+      }
+
+      const nextVersion = (latestVersion?.version_number ?? 0) + 1;
+
+      const { error: insertError } = await supabase
+        .from("business_knowledge_versions")
+        .insert({
+          item_id: item.id,
+          business_id: input.businessId,
+          created_by: input.createdBy,
+          version_number: nextVersion,
+          content,
+          status: "draft",
+          source_document_id: input.documentId,
+          source_type: "uploaded_document",
+        });
+
+      if (insertError) {
+        console.error("Knowledge version insert failed:", insertError);
+        const details = [
+          insertError.message,
+          insertError.details,
+          insertError.hint,
+          insertError.code,
+        ].filter(Boolean).join(" | ");
+        throw new Error(`Could not save the draft article version: ${details}`);
+      }
+
+      savedArticles += 1;
+    }
+
+    if (savedArticles === 0) {
+      throw new Error("No valid draft articles could be saved.");
+    }
+
     const { data: readyDocument, error: readyError } = await supabase
       .from("business_documents")
       .update({
@@ -98,9 +199,8 @@ export async function processDocument(
       throw new Error("Could not confirm the document is ready.");
     }
 
-    return result;
+    return { draftArticles: savedArticles };
   } catch (error) {
-    // Record failure so the document can be retried.
     const message =
       error instanceof Error
         ? error.message.slice(0, 500)
@@ -119,4 +219,3 @@ export async function processDocument(
     throw error;
   }
 }
-

@@ -237,10 +237,16 @@ export default function Home({
         normalized
       );
 
-    const isDifferentIntent =
-      /\b(subscription|plan|monthly price|upgrade|downgrade|billing|technical|problem|broken|error|troubleshooting|issue|not working|account|verify|verification|identity|access|security)\b/i.test(
-        question
-      );
+    const isRefundPolicyQuestion =
+  /\b(refunds?|returns?)\b/i.test(question) &&
+  /\b(policy|policies|polkicy|terms|rules|procedure|offer|offers|provide|provides|accept|accepts|allow|allows|what|explain|describe|tell me|check)\b/i.test(
+    question
+  );
+const isDifferentIntent =
+  isRefundPolicyQuestion ||
+  /\b(subscription|plan|monthly price|upgrade|downgrade|billing|technical|problem|broken|error|troubleshooting|issue|not working|account|verify|verification|identity|access|security|services?|treatments?|products?|packages?|pricing|prices?|costs?|fees?)\b/i.test(
+    question
+  );
 
     let effectiveQuestion = question;
 
@@ -564,11 +570,6 @@ export default function Home({
                     Streaming chat and browser-based voice prototype
                   </p>
 
-                  {conversationState.pendingRefund && (
-                    <p className="mt-3 text-xs text-blue-400">
-                      ● Remembering: waiting for refund order number
-                    </p>
-                  )}
 
                   {listening && (
                     <p className="mt-3 animate-pulse text-xs text-green-400">

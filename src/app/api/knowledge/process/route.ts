@@ -126,15 +126,6 @@ export async function POST(request: NextRequest) {
     }
 
     // 6. Handle documents that have already been processed or are busy.
-    if (document.status === "ready") {
-      return NextResponse.json({
-        success: true,
-        message: "This document has already been processed.",
-        indexedChunks: 0,
-        alreadyProcessed: true,
-      });
-    }
-
     if (document.status === "processing") {
       return NextResponse.json(
         { error: "This document is already being processed." },
@@ -142,7 +133,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (!["uploaded", "failed"].includes(document.status)) {
+    if (!["uploaded", "failed", "ready"].includes(document.status)) {
       return NextResponse.json(
         { error: "This document cannot be processed in its current state." },
         { status: 409 }
@@ -151,6 +142,7 @@ export async function POST(request: NextRequest) {
 
     // 7. Process the document using trusted database metadata.
     const result = await processDocument({
+      createdBy: user.id,
       businessId: document.business_id,
       documentId: document.id,
       fileName: document.file_name,
@@ -162,7 +154,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       success: true,
       message: "Document processed successfully.",
-      indexedChunks: result.indexedChunks,
+      draftArticles: result.draftArticles,
     });
   } catch (error) {
     console.error("Document processing failed:", error);

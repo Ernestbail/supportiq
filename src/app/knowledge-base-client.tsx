@@ -1,8 +1,9 @@
 
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
+import KnowledgeArticlesPanel from "./knowledge-articles-panel";
 
 type KnowledgeDocument = {
   id: string;
@@ -37,19 +38,18 @@ export default function KnowledgeBaseClient({
   const [documents, setDocuments] = useState<KnowledgeDocument[]>([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [processingDocumentId, setProcessingDocumentId] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
 
   /**
+     /**
    * Load only this workspace's document records.
    * Supabase RLS independently verifies membership.
    */
-  async function loadDocuments() {
-    setLoading(true);
-    setError("");
-
+  const loadDocuments = useCallback(async () => {
     const { data, error: queryError } = await supabase
       .from("business_documents")
       .select("id, file_name, mime_type, size_bytes, status, created_at")
@@ -59,15 +59,15 @@ export default function KnowledgeBaseClient({
     if (queryError) {
       setError("Unable to load your knowledge documents.");
     } else {
+      setError("");
       setDocuments((data ?? []) as KnowledgeDocument[]);
     }
 
     setLoading(false);
-  }
-
-  useEffect(() => {
-    void loadDocuments();
-  }, [businessId]);
+  }, [businessId, supabase]);
+useEffect(() => {
+  void Promise.resolve().then(() => loadDocuments());
+}, [loadDocuments]);
 
   /**
    * Upload one supported document through the signed-upload workflow.
@@ -162,7 +162,7 @@ export default function KnowledgeBaseClient({
 
      
       // Start document processing after successful registration.
-      setMessage("Processing document and generating embeddings...");
+      setMessage("Extracting document and generating draft articles...");
 
       const processingResponse = await fetch("/api/knowledge/process", {
         method: "POST",
@@ -182,7 +182,7 @@ export default function KnowledgeBaseClient({
       }
 
       setMessage(
-        `Document processed successfully. ${processing.indexedChunks} chunks indexed.`
+        `Document processed successfully. ${processing.draftArticles} draft articles created.`
       );
 
       await loadDocuments();
@@ -196,6 +196,46 @@ export default function KnowledgeBaseClient({
       setMessage("");
     } finally {
       setUploading(false);
+    }
+  }
+
+  async function handleReprocess(document: KnowledgeDocument) {
+    setError("");
+    setMessage("");
+    setProcessingDocumentId(document.id);
+
+    try {
+      setMessage(`Processing ${document.file_name} and generating draft articles...`);
+
+      const response = await fetch("/api/knowledge/process", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          businessId,
+          documentId: document.id,
+        }),
+      });
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        throw new Error(result.error ?? "Document processing failed.");
+      }
+
+      setMessage(
+        `Processing complete. ${result.draftArticles} draft articles are ready for review.`
+      );
+
+      await loadDocuments();
+    } catch (processingError) {
+      setMessage("");
+      setError(
+        processingError instanceof Error
+          ? processingError.message
+          : "Could not process the document."
+      );
+    } finally {
+      setProcessingDocumentId(null);
     }
   }
 
@@ -244,13 +284,19 @@ export default function KnowledgeBaseClient({
         )}
       </div>
 
+      <KnowledgeArticlesPanel businessId={businessId} />
+
       <div className="rounded-xl border border-slate-800 bg-slate-900 p-6">
         <div className="flex items-center justify-between">
           <h3 className="font-semibold">Your documents</h3>
 
           <button
             type="button"
-            onClick={() => void loadDocuments()}
+            onClick={() => {
+  setLoading(true);
+  setError("");
+  void loadDocuments();
+}}
             disabled={loading || uploading}
             className="text-sm text-blue-400 hover:text-blue-300 disabled:opacity-50"
           >
@@ -281,9 +327,23 @@ export default function KnowledgeBaseClient({
                   </p>
                 </div>
 
-                <span className="rounded-full bg-slate-800 px-3 py-1 text-xs text-slate-300">
-                  {document.status}
-                </span>
+                <div className="flex items-center gap-3">
+                  {["ready", "failed", "uploaded"].includes(document.status) && (
+                    <button
+                      type="button"
+                      onClick={() => void handleReprocess(document)}
+                      disabled={uploading || processingDocumentId !== null}
+                      className="rounded-lg border border-blue-500 px-3 py-2 text-xs font-medium text-blue-400 hover:bg-blue-500/10 disabled:opacity-50"
+                    >
+                      {processingDocumentId === document.id
+                        ? "Processing..."
+                        : "Reprocess"}
+                    </button>
+                  )}
+                  <span className="rounded-full bg-slate-800 px-3 py-1 text-xs text-slate-300">
+                    {document.status}
+                  </span>
+                </div>
               </div>
             ))}
           </div>

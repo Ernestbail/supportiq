@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "schedules": {
+    "supportiq-knowledge-indexing": {
+      "schedule": "*/15 * * * *",
+      "path": "/api/cron/index-knowledge",
+      "requestMethod": "GET"
+    }
+  }
+}
