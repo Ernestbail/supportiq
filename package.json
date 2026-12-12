@@ -15,7 +15,7 @@
     "@supabase/supabase-js": "^2.119.2",
     "mammoth": "^1.13.0",
     "next": "16.4.6",
-    "onnxruntime-node": "^1.30.0",
+    "onnxruntime-node": "^1.31.1",
     "openai": "^7.65.0",
     "pdfjs-dist": "^6.5.438",
     "react": "19.3.0",
