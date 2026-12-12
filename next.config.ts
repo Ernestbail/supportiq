@@ -1,3 +1,4 @@
+
 import type { NextConfig } from "next";
 
 const onnxRuntimeDependencies = [
@@ -12,6 +13,7 @@ const nextConfig: NextConfig = {
   outputFileTracingIncludes: {
     "/api/chat": onnxRuntimeDependencies,
     "/api/knowledge/process": onnxRuntimeDependencies,
+    "/api/cron/index-knowledge": onnxRuntimeDependencies,
   },
 
   turbopack: {
