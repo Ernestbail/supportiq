@@ -2,8 +2,13 @@
 import { searchKnowledgeBase } from "../vector/vector-search";
 import { searchBusinessKnowledge } from "../vector/search-business-knowledge";
 import { searchPublishedKnowledge } from "../vector/search-published-knowledge";
-import { generateKnowledgeAnswer } from "../ai/openai-client";
-
+import {
+  generateKnowledgeAnswer,
+  type AIConversationMessage,
+} from "../ai/openai-client";
+import { getActiveRefundPolicy } from "../knowledge/get-active-refund-policy";
+import { getActiveWorkflow } from "../workflows/get-active-workflow";
+import { getRefundAvailability } from "../business-settings/get-refund-availability";
 import {
   verifyCustomer,
   getSubscription,
@@ -23,7 +28,7 @@ type PolicyCategory =
 // Stores the final result of each refund checked during a conversation.
 export type RefundOutcome = {
   orderId: string;
-  status: "approved" | "denied";
+  status: "approved" | "denied" | "pending_review";
   reason: string;
   amount?: number;
   escalated: boolean;
@@ -58,14 +63,20 @@ const MINIMUM_SIMILARITY_SCORE = 0.15;
 export type AgentOptions = {
   /** The authenticated business workspace owning this conversation. */
   businessId: string;
+  /** The persisted conversation associated with this agent run. */
+  conversationId: string;
   businessName?: string;
   onEvent?: (event: string) => void;
   conversationState?: AgentConversationState;
+  conversationHistory?: AIConversationMessage[];
   /** Optional isolated search implementation used by automated tests. */
   searchPolicies?: typeof searchKnowledgeBase;
   /** Optional business-document search implementation used by automated tests. */
   searchBusinessDocuments?: typeof searchBusinessKnowledge;
   searchPublishedBusinessKnowledge?: typeof searchPublishedKnowledge;
+getActiveRefundPolicy?: typeof getActiveRefundPolicy;
+  getActiveWorkflow?: typeof getActiveWorkflow;
+  getRefundAvailability?: typeof getRefundAvailability;
 };
 
 export async function runSupportAgent(
@@ -77,12 +88,23 @@ export async function runSupportAgent(
   if (!businessId) {
     throw new Error("A business workspace ID is required.");
   }
+  const conversationId = options.conversationId.trim();
+  if (!conversationId) {
+    throw new Error("A persisted conversation ID is required.");
+  }
 
   const onEvent = options.onEvent;
   const conversationState = options.conversationState;
   const searchPolicies = options.searchPolicies ?? searchKnowledgeBase;
   const searchBusinessDocuments = options.searchBusinessDocuments ?? searchBusinessKnowledge;
+
   const searchPublishedBusinessKnowledge = options.searchPublishedBusinessKnowledge ?? searchPublishedKnowledge;
+  const retrieveActiveRefundPolicy =
+    options.getActiveRefundPolicy ?? getActiveRefundPolicy;
+  const retrieveActiveWorkflow =
+    options.getActiveWorkflow ?? getActiveWorkflow;
+  const retrieveRefundAvailability =
+    options.getRefundAvailability ?? getRefundAvailability;
   const events: AgentEvent[] = [];
   let toolsUsed = 0;
 
@@ -101,10 +123,8 @@ export async function runSupportAgent(
 
   const normalizedQuestion = question.trim().toLowerCase();
 
-  const customerMatch = question.match(/CUS-\d+/i);
-  const customerId = customerMatch
-    ? customerMatch[0].toUpperCase()
-    : "CUS-1001";
+  // Customer identity must come from a trusted integration, not chat text.
+  const customerId = "";
 
   const orderMatch = question.match(/ORD-\d+/i);
   const orderId = orderMatch?.[0].toUpperCase();
@@ -116,22 +136,88 @@ export async function runSupportAgent(
     /\b(refunds?|returns?)\b.{0,30}\b(status|update)\b/i.test(question) ||
     /\b(status|update)\b.{0,30}\b(refunds?|returns?)\b/i.test(question);
 
-  const isRefundPolicyQuestion =
-    mentionsRefund &&
-    !isRefundStatusQuestion &&
+    const isRefundPolicyQuestion =
+  mentionsRefund &&
+  !isRefundStatusQuestion &&
+  (
+    /^(refunds?|returns?)\s*[?.!]*$/i.test(normalizedQuestion) ||
     (
       /\b(policy|policies|polkicy|terms|rules|procedure)\b/i.test(question) ||
       /\b(offer|offers|provide|provides|accept|accepts|allow|allows)\b.{0,60}\b(refund|refunds|return|returns)\b/i.test(question) ||
       /\b(what|explain|describe|tell me|check)\b.{0,60}\b(refund|refunds|return|returns)\b/i.test(question) ||
-      /\b(refund|refunds|return|returns)\b.{0,60}\b(policy|policies|polkicy|terms|rules|procedure|check|explain)\b/i.test(question)
-    );
+      /\b(refund|refunds|return|returns)\b.{0,60}\b(policy|policies|polkicy|terms|rules|procedure|check|explain)\b/i.test(question) ||
+      /\b(what|how)\s+should\s+(the\s+)?(assistant|agent|we|you)\b.{0,100}\b(tell|say|respond|explain|answer|handle)\b/i.test(question)
+    ));
 
   // Recognize refund requests and follow-up order numbers.
   const isRefund =
     !isRefundPolicyQuestion &&
+    !isRefundStatusQuestion &&
     (/\brefund\b|\bmoney back\b|\breturn payment\b|\breimbursement\b|\bmoney returned\b/i.test(
       question
     ) || (currentState.pendingRefund && Boolean(orderId)));
+
+
+  // Refund requests must be checked against the business-level setting
+  // before asking for an order number or attempting any order validation.
+  if (isRefund) {
+    let refundAvailabilityEnabled = false;
+    let refundAvailabilityStatus = "error";
+
+    try {
+      const availability = await retrieveRefundAvailability(businessId);
+      refundAvailabilityStatus = availability.status;
+      refundAvailabilityEnabled = availability.status === "enabled";
+    } catch {
+      // Fail closed when the settings lookup is unavailable.
+      refundAvailabilityEnabled = false;
+    }
+
+    if (!refundAvailabilityEnabled) {
+      const reason =
+        "SupportIQ doesn't have enough information to determine the refund options.";
+
+      addEvent("Refund availability is not confirmed; referring to human support");
+
+      toolsUsed++;
+      const escalation = await escalateToHuman(
+        businessId,
+        conversationId,
+        "refund_dispute",
+        `Refund request could not proceed because business refund availability was ${refundAvailabilityStatus}. Customer message: ${question}`
+      );
+
+      const outcome: RefundOutcome | undefined = orderId
+        ? {
+            orderId,
+            status: "pending_review",
+            reason,
+            escalated: escalation.success,
+            escalationCreated: escalation.success,
+          }
+        : undefined;
+
+      return {
+        answer: escalation.success
+          ? `${reason} I've referred your request to human support. No refund has been approved or issued.`
+          : `${reason} I couldn't create a human support request. Please contact the business directly. No refund has been approved or issued.`,
+        events,
+        escalated: escalation.success,
+        toolsUsed,
+        conversationState: {
+          pendingRefund: false,
+          refundOutcomes: outcome
+            ? [
+                ...currentState.refundOutcomes.filter(
+                  (item) => item.orderId !== orderId
+                ),
+                outcome,
+              ]
+            : currentState.refundOutcomes,
+        },
+      };
+    }
+  }
 
   // Distinguish questions about the business's offerings from questions
   // about an individual customer's existing subscription.
@@ -155,6 +241,34 @@ export async function runSupportAgent(
     /\baccount\b|\bverify\b|\bverification\b|\bidentity\b|\baccess\b|\bsecurity\b|\blog ?in\b|\bsign ?in\b|\bpassword\b|\bforgot password\b/i.test(
       question
     );
+
+  const requiresTrustedCustomerIdentity =
+    (!isRefundPolicyQuestion && mentionsRefund) ||
+    isSubscription ||
+    isAccountQuestion;
+
+  if (requiresTrustedCustomerIdentity) {
+    addEvent("Customer identity is not verified by a trusted business integration");
+    addEvent("Referring customer-specific request to human support");
+
+    toolsUsed++;
+    const escalation = await escalateToHuman(
+      businessId,
+      conversationId,
+      "customer_request",
+      `Customer-specific request requires trusted identity verification. Customer message: ${question}`
+    );
+
+    return {
+      answer: escalation.success
+        ? "I can't securely access customer account, order, subscription, or refund records from the information provided in this chat. I've referred your request to human support for verification. No account changes or refund actions were made."
+        : "I can't securely access customer account, order, subscription, or refund records from the information provided in this chat. Please contact the business directly for identity verification. No account changes or refund actions were made.",
+      events,
+      escalated: escalation.success,
+      toolsUsed,
+      conversationState: currentState,
+    };
+  }
 
   const isGreeting =
     /^(hi|hello|hey|good morning|good afternoon|good evening|howdy)(\s+(there|how are you|how's it going|how are things))?[!.?,\s]*$/i.test(
@@ -214,7 +328,8 @@ export async function runSupportAgent(
       toolsUsed++;
 
       const escalation = await escalateToHuman(
-        customerId,
+        businessId,
+          conversationId,
         "customer_request",
         `Customer requested human support. Request: ${question}`
       );
@@ -316,7 +431,8 @@ let escalationCreatedThisTurn = false;
           toolsUsed++;
 
           const escalation = await escalateToHuman(
-            customerId,
+            businessId,
+          conversationId,
             "refund_dispute",
             `Customer appealed the refund decision for ${outcome.orderId}. Original reason: ${outcome.reason}`
           );
@@ -374,6 +490,18 @@ escalationCreatedThisTurn = escalation.success;
                 ? "A human support review was successfully requested."
                 : "A human support review request has not been successfully created."
             }`,
+            events,
+            escalated: false,
+            toolsUsed,
+            conversationState: currentState,
+          };
+        }
+
+        if (outcome.status === "pending_review") {
+          return {
+            answer: outcome.escalationCreated
+              ? `Your refund request for ${outcome.orderId} is awaiting human review. A review request has been created. No final decision has been made yet.`
+              : `Your refund request for ${outcome.orderId} has not been automatically approved. No final decision has been made, and I couldn't create a human review request. Please contact support for assistance.`,
             events,
             escalated: false,
             toolsUsed,
@@ -463,12 +591,12 @@ escalationCreatedThisTurn = escalation.success;
     // uploaded documents. Sensitive customer actions continue through the
     // existing verification and support workflows below.
     const isGeneralBusinessQuestion =
-      isBusinessOfferingQuestion ||
-      (!isRefund &&
-        !isSubscription &&
-        !isTechnical &&
-        !isAccountQuestion);
-
+  !isRefundPolicyQuestion &&
+  (isBusinessOfferingQuestion ||
+    (!isRefund &&
+      !isSubscription &&
+      !isTechnical &&
+      !isAccountQuestion));
     if (isGeneralBusinessQuestion) {
       addEvent("Searching published knowledge and uploaded business documents...");
       toolsUsed++;
@@ -514,7 +642,8 @@ escalationCreatedThisTurn = escalation.success;
 
       const aiResult = await generateKnowledgeAnswer(
         question,
-        relevantKnowledge
+        relevantKnowledge,
+        options.conversationHistory
       );
 
       addEvent(`AI response generated using ${aiResult.model}`);
@@ -527,12 +656,59 @@ escalationCreatedThisTurn = escalation.success;
         conversationState: currentState,
       };
     }
+    // Answer refund-policy questions using this business's active Supabase policy.
+if (isRefundPolicyQuestion) {
+  addEvent("Retrieving active business refund policy from Supabase...");
+  toolsUsed++;
 
-    if (!customerMatch) {
-      addEvent("Using simulated demo customer session: CUS-1001");
-    }
+  const refundPolicy = await retrieveActiveRefundPolicy(businessId);
 
-    // Step 7: Verify customer identity before accessing account information.
+  if (refundPolicy.status === "found") {
+    addEvent(
+      `Active refund policy retrieved: ${refundPolicy.policy.title}`
+    );
+
+    return {
+      answer: `Our refund policy is: ${refundPolicy.policy.content}`,
+      events,
+      escalated: false,
+      toolsUsed,
+      conversationState: currentState,
+    };
+  }
+
+  addEvent(
+    refundPolicy.status === "ambiguous"
+      ? "Multiple active refund policies found"
+      : "No active refund policy found"
+  );
+
+  addEvent("Escalating refund-policy question to human support...");
+  toolsUsed++;
+
+  const escalation = await escalateToHuman(
+    businessId,
+          conversationId,
+    "low_confidence",
+    `The refund policy could not be safely determined (${refundPolicy.status}). Customer question: ${question}`
+  );
+
+  if (escalation.success) {
+    addEvent("Human support escalation created");
+  }
+
+  return {
+    answer: escalation.success
+      ? "I couldn't safely determine the current refund policy. I've referred your question to human support for clarification."
+      : "I couldn't safely determine the current refund policy, and I couldn't create a human support request. Please contact the business directly.",
+    events,
+    escalated: escalation.success,
+    toolsUsed,
+    conversationState: currentState,
+  };
+}
+
+// Step 7: Verify customer identity before accessing account information.
     addEvent("Running customer verification...");
 
     toolsUsed++;
@@ -546,7 +722,8 @@ escalationCreatedThisTurn = escalation.success;
       toolsUsed++;
 
       const escalation = await escalateToHuman(
-        customerId,
+        businessId,
+          conversationId,
         "identity_verification",
         `Customer verification failed: ${verification.message}`
       );
@@ -567,89 +744,126 @@ escalationCreatedThisTurn = escalation.success;
     }
 
     addEvent("Customer identity verified");
+  let subscription: Awaited<ReturnType<typeof getSubscription>> | null = null;
+    if (!isRefund && !isRefundPolicyQuestion) {
 
-    // Step 8: Check the customer's subscription.
-    addEvent("Checking subscription...");
-
-    toolsUsed++;
-
-    const subscription = await getSubscription(customerId);
-
-    if (!subscription.success || !subscription.subscription) {
-      addEvent("Subscription check failed");
-      addEvent("Escalating billing issue...");
+      // Step 8: Check the customer's subscription.
+      addEvent("Checking subscription...");
 
       toolsUsed++;
 
-      const escalation = await escalateToHuman(
-        customerId,
-        "billing_issue",
-        `Subscription lookup failed: ${subscription.message}`
-      );
+     subscription = await getSubscription(customerId);
 
-      if (escalation.success) {
-        addEvent("Human support escalation created");
+      if (!subscription.success || !subscription.subscription) {
+        addEvent("Subscription check failed");
+        addEvent("Escalating billing issue...");
+
+        toolsUsed++;
+
+        const escalation = await escalateToHuman(
+          businessId,
+          conversationId,
+          "billing_issue",
+          `Subscription lookup failed: ${subscription.message}`
+        );
+
+        if (escalation.success) {
+          addEvent("Human support escalation created");
+        }
+
+        return {
+          answer: escalation.success
+            ? "I couldn't retrieve your subscription details. I've referred this issue for human review."
+            : "I couldn't retrieve your subscription details, and I couldn't create a human support request. Please try again.",
+          events,
+          escalated: escalation.success,
+          toolsUsed,
+          conversationState: currentState,
+        };
       }
 
-      return {
-        answer: escalation.success
-          ? "I couldn't retrieve your subscription details. I've referred this issue for human review."
-          : "I couldn't retrieve your subscription details, and I couldn't create a human support request. Please try again.",
-        events,
-        escalated: escalation.success,
-        toolsUsed,
-        conversationState: currentState,
-      };
-    }
-
-    addEvent(
-      `Subscription checked: ${subscription.subscription.plan} plan`
-    );
-
-    // Step 9: Retrieve relevant support policies from Qdrant.
-    addEvent("Generating question embedding...");
-    addEvent("Searching Qdrant knowledge base...");
-
-    toolsUsed++;
-
-    const policyResults = await searchPolicies(question, businessId, 3);
-    const policy = policyResults[0];
-    const relevanceScore = policy?.score ?? 0;
-
-    // Reject low-relevance results instead of generating unsupported guidance.
-    if (!policy || relevanceScore < MINIMUM_SIMILARITY_SCORE) {
       addEvent(
-        `Vector similarity below threshold: ${relevanceScore.toFixed(3)}`
+        `Subscription checked: ${subscription.subscription.plan} plan`
       );
-
-      addEvent("Escalating low-confidence request...");
-
-      toolsUsed++;
-
-      const escalation = await escalateToHuman(
-        customerId,
-        "low_confidence",
-        `No sufficiently relevant support policy was found. Customer question: ${question}`
-      );
-
-      if (escalation.success) {
-        addEvent("Human support escalation created");
-      }
-
-      return {
-        answer: escalation.success
-          ? "I couldn't find sufficiently relevant support guidance. I've referred your request to a human support representative."
-          : "I couldn't find sufficiently relevant support guidance, and the human support request could not be created.",
-        events,
-        escalated: escalation.success,
-        toolsUsed,
-        conversationState: currentState,
-      };
     }
 
+
+// Step 9: Retrieve the correct source of policy information.
+let activeRefundPolicy:
+  | Awaited<ReturnType<typeof retrieveActiveRefundPolicy>>
+  | null = null;
+
+let activeRefundWorkflow:
+  | Awaited<ReturnType<typeof retrieveActiveWorkflow>>
+  | null = null;
+
+let policy: Awaited<ReturnType<typeof searchPolicies>>[number] | undefined;
+
+if (isRefund) {
+  addEvent("Retrieving active refund policy from Supabase...");
+  toolsUsed++;
+
+  activeRefundPolicy = await retrieveActiveRefundPolicy(businessId);
+
+  addEvent(
+    activeRefundPolicy.status === "found"
+      ? `Active refund policy retrieved: ${activeRefundPolicy.policy.title}`
+      : `Refund policy lookup result: ${activeRefundPolicy.status}`
+  );
+
+  addEvent("Retrieving business refund workflow...");
+  toolsUsed++;
+
+  activeRefundWorkflow = await retrieveActiveWorkflow(businessId, "refund");
+
+  addEvent(
+    activeRefundWorkflow.status === "found"
+      ? `Active refund workflow loaded: version ${activeRefundWorkflow.workflow.versionNumber}`
+      : `Refund workflow lookup result: ${activeRefundWorkflow.status}`
+  );
+} else {
+  addEvent("Generating question embedding...");
+  addEvent("Searching Qdrant knowledge base...");
+  toolsUsed++;
+
+  const policyResults = await searchPolicies(question, businessId, 3);
+  policy = policyResults[0];
+  const relevanceScore = policy?.score ?? 0;
+
+  if (!policy || relevanceScore < MINIMUM_SIMILARITY_SCORE) {
     addEvent(
-      `Vector policy retrieved: ${policy.policyId} (similarity: ${relevanceScore.toFixed(3)})`
+      `Vector similarity below threshold: ${relevanceScore.toFixed(3)}`
     );
+
+    addEvent("Escalating low-confidence request...");
+    toolsUsed++;
+
+    const escalation = await escalateToHuman(
+      businessId,
+          conversationId,
+      "low_confidence",
+      `No sufficiently relevant support policy was found. Customer question: ${question}`
+    );
+
+    if (escalation.success) {
+      addEvent("Human support escalation created");
+    }
+
+    return {
+      answer: escalation.success
+        ? "I couldn't find sufficiently relevant support guidance. I've referred your request to a human support representative."
+        : "I couldn't find sufficiently relevant support guidance, and the human support request could not be created.",
+      events,
+      escalated: escalation.success,
+      toolsUsed,
+      conversationState: currentState,
+    };
+  }
+
+  addEvent(
+    `Vector policy retrieved: ${policy.policyId} (similarity: ${relevanceScore.toFixed(3)})`
+  );
+}
 
     // Step 10: Determine the support category from the customer's intent.
     const detectedCategory: PolicyCategory = isRefund
@@ -661,7 +875,7 @@ escalationCreatedThisTurn = escalation.success;
           : "account";
 
     // Do not use a policy that belongs to a different support category.
-    if (policy.category !== detectedCategory) {
+    if (!isRefund && policy && policy.category !== detectedCategory) {
       addEvent(
         `Policy category mismatch: expected ${detectedCategory}, received ${policy.category}`
       );
@@ -671,7 +885,8 @@ escalationCreatedThisTurn = escalation.success;
       toolsUsed++;
 
       const escalation = await escalateToHuman(
-        customerId,
+        businessId,
+          conversationId,
         "low_confidence",
         `Retrieved policy category did not match the detected request category. Customer question: ${question}`
       );
@@ -691,39 +906,42 @@ escalationCreatedThisTurn = escalation.success;
       };
     }
 
-    // Step 11: Check and process refund eligibility.
-    if (detectedCategory === "refund" && orderId) {
-      addEvent(`Checking refund for order ${orderId}...`);
+    // Step 11: Handle refund requests using the active business policy.
+    if (isRefund && orderId) {
+      if (!activeRefundPolicy || activeRefundPolicy.status !== "found") {
+        const policyStatus = activeRefundPolicy?.status ?? "missing";
 
-      toolsUsed++;
+        addEvent(`Refund policy unavailable: ${policyStatus}`);
+        addEvent("Escalating refund request for human review...");
+        toolsUsed++;
 
-      const refund = await processRefund(customerId, orderId);
+        const escalation = await escalateToHuman(
+          businessId,
+          conversationId,
+          "refund_dispute",
+          `Refund request for ${orderId} cannot be evaluated because the active business refund policy is ${policyStatus}.`
+        );
 
-      if (refund.success && refund.refund) {
-        addEvent("Refund eligibility approved");
-
-        const newOutcome: RefundOutcome = {
-          orderId: refund.refund.orderId,
-          status: "approved",
-          reason: refund.message,
-          amount: refund.refund.amount,
-          escalated: false,
-          escalationCreated: false,
+        const reason = `The active refund policy could not be safely determined (${policyStatus}).`;
+        const outcome: RefundOutcome = {
+          orderId,
+          status: "pending_review",
+          reason,
+          escalated: escalation.success,
+          escalationCreated: escalation.success,
         };
 
-        // Replace an older decision for this order instead of creating
-        // duplicate records for the same order.
         const updatedOutcomes = [
-          ...currentState.refundOutcomes.filter(
-            (outcome) => outcome.orderId !== newOutcome.orderId
-          ),
-          newOutcome,
+          ...currentState.refundOutcomes.filter((item) => item.orderId !== orderId),
+          outcome,
         ];
 
         return {
-          answer: `${refund.message} Order: ${refund.refund.orderId}. Amount: $${refund.refund.amount}.`,
+          answer: escalation.success
+            ? `${reason} I've referred your request for human review.`
+            : `${reason} I couldn't create a human review request. Please contact the business directly.`,
           events,
-          escalated: false,
+          escalated: escalation.success,
           toolsUsed,
           conversationState: {
             pendingRefund: false,
@@ -732,40 +950,251 @@ escalationCreatedThisTurn = escalation.success;
         };
       }
 
-      addEvent("Refund could not be automatically approved");
-      addEvent("Escalating refund request for human review...");
+      const policyContent = activeRefundPolicy.policy.content;
+      // Policy wording is context for human review, not an automatic
+      // customer-specific refund decision.
+      if (
+        /\\bno refunds?\\b|\\bnon[- ]refundable\\b|\\ball sales are final\\b|\\brefunds? (?:are|will be) not (?:allowed|accepted|available)\\b/i.test(
+          policyContent
+        )
+      ) {
+        const reason =
+          "The active business refund policy contains restrictive refund terms. SupportIQ cannot make a final decision on this individual request.";
 
-      toolsUsed++;
+        addEvent("Refund policy contains restrictive terms");
+        addEvent("Referring refund request for mandatory human review");
 
-      const escalation = await escalateToHuman(
-        customerId,
-        "refund_dispute",
-        `Refund request for ${orderId} requires human review. Details: ${refund.message}`
-      );
+        toolsUsed++;
+        const escalation = await escalateToHuman(
+          businessId,
+          conversationId,
+          "refund_dispute",
+          `Refund request for ${orderId}. ${reason} Active policy: ${policyContent}`
+        );
 
-      if (escalation.success) {
-        addEvent("Human support escalation created");
+        const outcome: RefundOutcome = {
+          orderId,
+          status: "pending_review",
+          reason,
+          escalated: escalation.success,
+          escalationCreated: escalation.success,
+        };
+
+        return {
+          answer: escalation.success
+            ? `${reason} I've referred your request for human review. No refund has been approved or issued.`
+            : `${reason} I couldn't create a human review request. Please contact the business directly. No refund has been approved or issued.`,
+          events,
+          escalated: escalation.success,
+          toolsUsed,
+          conversationState: {
+            pendingRefund: false,
+            refundOutcomes: [
+              ...currentState.refundOutcomes.filter(
+                (item) => item.orderId !== orderId
+              ),
+              outcome,
+            ],
+          },
+        };
       }
 
-      const deniedOutcome: RefundOutcome = {
+      // A refund workflow must be valid and active before validation.
+      if (!activeRefundWorkflow || activeRefundWorkflow.status !== "found") {
+        const workflowStatus = activeRefundWorkflow?.status ?? "missing";
+        const reason = `The business refund workflow could not be safely determined (${workflowStatus}).`;
+
+        addEvent(reason);
+        toolsUsed++;
+
+        const escalation = await escalateToHuman(
+          businessId,
+          conversationId,
+          "refund_dispute",
+          `Refund request for ${orderId}. ${reason}`
+        );
+
+        const outcome: RefundOutcome = {
+          orderId,
+          status: "pending_review",
+          reason,
+          escalated: escalation.success,
+          escalationCreated: escalation.success,
+        };
+
+        return {
+          answer: escalation.success
+            ? `${reason} I've referred your request for human review. No refund has been approved or issued.`
+            : `${reason} I couldn't create a human review request. Please contact the business directly.`,
+          events,
+          escalated: escalation.success,
+          toolsUsed,
+          conversationState: {
+            pendingRefund: false,
+            refundOutcomes: [
+              ...currentState.refundOutcomes.filter((item) => item.orderId !== orderId),
+              outcome,
+            ],
+          },
+        };
+      }
+
+      const refundWorkflowConfig = activeRefundWorkflow.workflow.configuration;
+
+      // Disabled eligibility checks do not constitute a refund denial.
+      // Refer the request for mandatory human review.
+      if (!refundWorkflowConfig.eligibility.enabled) {
+        const reason =
+          "Refund eligibility checks are disabled, so SupportIQ cannot determine whether this request qualifies.";
+
+        addEvent(reason);
+        addEvent("Referring refund request for mandatory human review");
+
+        toolsUsed++;
+        const escalation = await escalateToHuman(
+          businessId,
+          conversationId,
+          "refund_dispute",
+          `Refund request for ${orderId}. ${reason}`
+        );
+
+        const outcome: RefundOutcome = {
+          orderId,
+          status: "pending_review",
+          reason,
+          escalated: escalation.success,
+          escalationCreated: escalation.success,
+        };
+
+        return {
+          answer: escalation.success
+            ? `${reason} I've referred your request for human review. No refund has been approved or issued.`
+            : `${reason} I couldn't create a human review request. Please contact the business directly. No refund has been approved or issued.`,
+          events,
+          escalated: escalation.success,
+          toolsUsed,
+          conversationState: {
+            pendingRefund: false,
+            refundOutcomes: [
+              ...currentState.refundOutcomes.filter(
+                (item) => item.orderId !== orderId
+              ),
+              outcome,
+            ],
+          },
+        };
+      }
+
+      // Order validation is not refund approval. Human approval remains required.
+      addEvent(`Validating order ${orderId} against the refund request...`);
+      toolsUsed++;
+
+      const refund = await processRefund(customerId, orderId, {
+        requireVerifiedCustomer:
+          refundWorkflowConfig.eligibility.requireVerifiedCustomer,
+        requirePaidOrder:
+          refundWorkflowConfig.eligibility.requirePaidOrder,
+      });
+
+      addEvent(
+        refund.success && refund.refund
+          ? "Order validation successful"
+          : "Order validation unsuccessful"
+      );
+
+      const windowDays = refundWorkflowConfig.eligibility.windowDays;
+
+      const outsideRefundWindow =
+        refund.success &&
+        refund.refund !== null &&
+        windowDays !== null &&
+        refund.refund.daysSincePurchase > windowDays;
+
+      if (outsideRefundWindow) {
+        const reason =
+          `This order is outside the business refund window of ${windowDays} days. SupportIQ cannot make a final decision on this request.`;
+
+        addEvent(reason);
+        addEvent("Referring refund request for mandatory human review");
+
+        toolsUsed++;
+        const escalation = await escalateToHuman(
+          businessId,
+          conversationId,
+          "refund_dispute",
+          `Refund request for ${orderId}. ${reason}`
+        );
+
+        const outcome: RefundOutcome = {
+          orderId,
+          status: "pending_review",
+          reason,
+          amount: refund.refund?.amount,
+          escalated: escalation.success,
+          escalationCreated: escalation.success,
+        };
+
+        return {
+          answer: escalation.success
+            ? `${reason} I've referred your request for human review. No refund has been approved or issued.`
+            : `${reason} I couldn't create a human review request. Please contact the business directly. No refund has been approved or issued.`,
+          events,
+          escalated: escalation.success,
+          toolsUsed,
+          conversationState: {
+            pendingRefund: false,
+            refundOutcomes: [
+              ...currentState.refundOutcomes.filter(
+                (item) => item.orderId !== orderId
+              ),
+              outcome,
+            ],
+          },
+        };
+      }
+
+      const shouldEscalate =
+        refund.success && refund.refund
+          ? true
+          : refundWorkflowConfig.escalation.enabled &&
+            refundWorkflowConfig.escalation.onValidationFailure;
+
+      let escalation = { success: false };
+
+      if (shouldEscalate) {
+        addEvent("Escalating refund request for human review...");
+        toolsUsed++;
+        escalation = await escalateToHuman(
+          businessId,
+          conversationId,
+          "refund_dispute",
+          `Refund request for ${orderId}. Active policy: ${policyContent}. Validation result: ${refund.message}. Human approval is required.`
+        );
+      }
+
+      const reason =
+        refund.success && refund.refund
+          ? `Order validation succeeded, but the active refund policy requires human review before any approval. ${policyContent}`
+          : `Order validation could not be completed: ${refund.message}`;
+
+      const outcome: RefundOutcome = {
         orderId,
-        status: "denied",
-        reason: refund.message,
+        status: "pending_review",
+        reason,
+        amount: refund.success && refund.refund ? refund.refund.amount : undefined,
         escalated: escalation.success,
         escalationCreated: escalation.success,
       };
 
       const updatedOutcomes = [
-        ...currentState.refundOutcomes.filter(
-          (outcome) => outcome.orderId !== orderId
-        ),
-        deniedOutcome,
+        ...currentState.refundOutcomes.filter((item) => item.orderId !== orderId),
+        outcome,
       ];
 
       return {
         answer: escalation.success
-          ? `${refund.message} I've referred this refund request for human review.`
-          : `${refund.message} I couldn't create a human support review request.`,
+          ? `${reason} I've referred your request for human review. No refund has been approved or issued.`
+          : `${reason} I couldn't create a human review request. No refund has been approved or issued. Please contact the business directly.`,
         events,
         escalated: escalation.success,
         toolsUsed,
@@ -777,8 +1206,12 @@ escalationCreatedThisTurn = escalation.success;
     }
 
     // Step 12: Handle subscription questions.
-    if (detectedCategory === "subscription") {
+    if (detectedCategory === "subscription" && subscription?.subscription) {
       addEvent("Preparing subscription information");
+
+      if (!policy) {
+        throw new Error("No validated subscription policy was available.");
+      }
 
       return {
         answer: `${policy.content} Your current subscription is ${subscription.subscription.plan} at $${subscription.subscription.monthlyPrice} per month. Current subscription status: ${subscription.subscription.status}.`,
@@ -787,6 +1220,10 @@ escalationCreatedThisTurn = escalation.success;
         toolsUsed,
         conversationState: currentState,
       };
+    }
+
+    if (!policy) {
+      throw new Error("No validated support policy was available.");
     }
 
     // Step 13: Handle technical support questions.
@@ -827,56 +1264,23 @@ escalationCreatedThisTurn = escalation.success;
       conversationState: currentState,
     };
   } catch (error) {
-    // Log unexpected errors for developer investigation while returning
-    // a safe message that does not expose internal implementation details.
-  const details = error as {
-  status?: number;
-  statusText?: string;
-  url?: string;
-  data?: unknown;
-};
+    const details = error as {
+      status?: number;
+      statusText?: string;
+      url?: string;
+      data?: unknown;
+    };
 
-console.error("SupportIQ agent error details:", {
-  name: error instanceof Error ? error.name : "UnknownError",
-  message: error instanceof Error ? error.message : String(error),
-  status: details.status,
-  statusText: details.statusText,
-  url: details.url,
-});
+    console.error("SupportIQ agent error:", {
+      name: error instanceof Error ? error.name : "UnknownError",
+      message: error instanceof Error ? error.message : String(error),
+      stack: error instanceof Error ? error.stack : undefined,
+      status: details.status,
+      statusText: details.statusText,
+      url: details.url,
+      data: details.data,
+    });
 
-console.error(
-  "Qdrant error response body:",
-  JSON.stringify(details.data, null, 2)
-);
-
-console.error("SupportIQ agent error details:", {
-  name: error instanceof Error ? error.name : "UnknownError",
-  message: error instanceof Error ? error.message : String(error),
-  status: details.status,
-  statusText: details.statusText,
-  url: details.url,
-});
-
-console.error(
-  "Qdrant error response body:",
-  JSON.stringify(details.data, null, 2)
-);
-
-console.error(
-  "SupportIQ agent error:",
-  error instanceof Error
-    ? `${error.name}: ${error.message}\n${error.stack ?? ""}`
-    : String(error)
-);
-
-console.error(
-  "SupportIQ agent error properties:",
-  error instanceof Error
-    ? Object.getOwnPropertyNames(error)
-    : "Not a standard Error"
-);
-
-console.dir(error, { depth: 6 });
     addEvent("Agent encountered an unexpected error");
     addEvent("Using safe fallback response");
 

@@ -151,14 +151,22 @@ const refundOrders: RefundOrder[] = [
 ];
 
 // ----------------------------------
-// REFUND PROCESSING TOOL
+// REFUND VALIDATION TOOL
 // ----------------------------------
 
 export async function processRefund(
   customerId: string,
-  orderId: string
+  orderId: string,
+  options: {
+    requireVerifiedCustomer?: boolean;
+    requirePaidOrder?: boolean;
+  } = {}
 ) {
-  // First, confirm order ownership.
+  const {
+    requireVerifiedCustomer = true,
+    requirePaidOrder = true,
+  } = options;
+  // Confirm that the order belongs to this customer.
   const order = refundOrders.find(
     (item) =>
       item.orderId === orderId &&
@@ -173,45 +181,43 @@ export async function processRefund(
     };
   }
 
-  // Verify customer identity and account status.
-  const verification = await verifyCustomer(customerId);
+  // Apply the business-configured customer verification requirement.
+  if (requireVerifiedCustomer) {
+    const verification = await verifyCustomer(customerId);
 
-  if (!verification.success) {
+    if (!verification.success) {
+      return {
+        success: false,
+        message: "Customer verification failed.",
+        refund: null,
+      };
+    }
+  }
+
+  // Apply the business-configured payment requirement.
+  if (requirePaidOrder && order.paymentStatus !== "paid") {
     return {
       success: false,
-      message: "Refund denied: customer verification failed.",
+      message: "Payment has not been completed.",
       refund: null,
     };
   }
 
-  // Confirm payment was completed.
-  if (order.paymentStatus !== "paid") {
-    return {
-      success: false,
-      message: "Refund denied: payment is not completed.",
-      refund: null,
-    };
-  }
-
-  // Enforce the 30-day refund policy.
-  if (order.daysSincePurchase > 30) {
-    return {
-      success: false,
-      message:
-        "Refund denied: the 30-day refund window has expired.",
-      refund: null,
-    };
-  }
-
-  // Simulate an approved refund.
+  // Validation succeeded. Do not approve a refund here.
+  // The business-specific refund policy must make that decision.
   return {
     success: true,
-    message:
-      "Refund approved. This is a simulation only; no money was transferred.",
+    message: [
+      requireVerifiedCustomer ? "Customer verified" : "Customer verification not required",
+      "order ownership confirmed",
+      requirePaidOrder ? "payment completed" : "payment requirement not enforced",
+      "refund policy evaluation is required",
+    ].join(", ") + ".",
     refund: {
       orderId: order.orderId,
       amount: order.amount,
-      status: "simulated_approved" as const,
+      daysSincePurchase: order.daysSincePurchase,
+      status: "validated" as const,
     },
   };
 }
@@ -220,61 +226,28 @@ export async function processRefund(
 // HUMAN ESCALATION TOOL
 // ----------------------------------
 
-export type EscalationReason =
-  | "identity_verification"
-  | "refund_dispute"
-  | "billing_issue"
-  | "low_confidence"
-  | "customer_request"
-  | "technical_issue";
+import { createEscalation, type EscalationReason } from "@/lib/escalations/create-escalation";
+
+export type { EscalationReason };
 
 export async function escalateToHuman(
-  customerId: string,
+  businessId: string,
+  conversationId: string,
   reason: EscalationReason,
   details: string
 ) {
-  const customer = customers.find(
-    (item) => item.id === customerId
-  );
-
-  if (!customer) {
-    return {
-      success: false,
-      message: "Cannot escalate: customer not found.",
-      escalation: null,
-    };
-  }
-
-  if (!details.trim()) {
-    return {
-      success: false,
-      message: "Escalation details are required.",
-      escalation: null,
-    };
-  }
-
-  // Mock escalation record.
-  const escalation = {
-    escalationId: `ESC-${Date.now()}`,
-    customerId,
-    customerName: customer.name,
+  return createEscalation({
+    businessId,
+    conversationId,
     reason,
     details,
-    status: "pending_human_review" as const,
-    createdAt: new Date().toISOString(),
-  };
-
-  return {
-    success: true,
-    message:
-      "Request successfully prepared for human review. This is a simulated handoff.",
-    escalation,
-  };
+  });
 }
 
-/**
- * Contract status returned by the mock contract verification tool.
- */
+// ----------------------------------
+// CONTRACT STATUS TYPE
+// ----------------------------------
+
 export type ContractStatus = {
   customerId: string;
   status: "active" | "expired" | "terminated";
@@ -286,10 +259,6 @@ export type ContractStatus = {
 // CONTRACT DATABASE (MOCK)
 // ----------------------------------
 
-/**
- * Simulated customer contracts.
- * These records are for assessment demonstrations only.
- */
 const contracts: ContractStatus[] = [
   {
     customerId: "CUS-1001",
@@ -309,12 +278,6 @@ const contracts: ContractStatus[] = [
 // CONTRACT STATUS TOOL
 // ----------------------------------
 
-/**
- * Retrieves a customer's contract status.
- *
- * This tool provides contract information only.
- * It does not modify or renew contracts.
- */
 export async function getContractStatus(customerId: string) {
   const contract = contracts.find(
     (item) => item.customerId === customerId

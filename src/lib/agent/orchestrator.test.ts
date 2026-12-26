@@ -16,6 +16,7 @@ import { runSupportAgent } from "./orchestrator";
 
 const options = {
   businessId: "test-business",
+  conversationId: "test-conversation",
   businessName: "Test Business",
   searchBusinessDocuments: vi.fn(async () => []),
   searchPolicies: vi.fn(async () => []),
@@ -42,7 +43,7 @@ describe("Support agent conversation handling", () => {
     expect(result.toolsUsed).toBe(0);
   });
 
-  it("answers a refund status follow-up from conversation history", async () => {
+  it("does not disclose simulated refund history without trusted customer identity", async () => {
     const result = await runSupportAgent(
       "Can you check my refund status?",
       {
@@ -63,9 +64,15 @@ describe("Support agent conversation handling", () => {
       }
     );
 
-    expect(result.answer).toContain("ORD-5001");
-    expect(result.answer).toContain("approved");
-    expect(result.events).toContain("Conversation memory retrieved");
+    expect(result.answer).toContain("can't securely access customer account");
+    expect(result.answer).not.toContain("ORD-5001");
+    expect(result.answer).not.toContain("approved");
+    expect(result.events).toContain(
+      "Customer identity is not verified by a trusted business integration"
+    );
+    expect(result.events).toContain(
+      "Referring customer-specific request to human support"
+    );
     expect(options.searchBusinessDocuments).not.toHaveBeenCalled();
   });
 });

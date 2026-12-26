@@ -1,10 +1,13 @@
 
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import KnowledgeBaseClient from "./knowledge-base-client";
+import EscalationsClient from "./components/escalations-client";
+import ConversationsClient from "./components/conversations-client";
+import PaymentIntegrationsClient from "./components/payment-integrations-client";
 
 type Message = {
   role: "user" | "assistant";
@@ -15,7 +18,7 @@ type AgentConversationState = {
   pendingRefund: boolean;
   refundOutcomes: {
     orderId: string;
-    status: "approved" | "denied";
+    status: "approved" | "denied" | "pending_review";
     reason: string;
     amount?: number;
     escalated: boolean;
@@ -39,6 +42,7 @@ type ObservabilityData = {
 
 type AgentResult = {
   answer: string;
+  conversationId?: string;
   events: string[];
   escalated: boolean;
   toolsUsed: number;
@@ -72,16 +76,18 @@ type DashboardClientProps = {
   businessId: string;
   businessName: string;
   industry: string;
+  role: "owner" | "admin" | "agent" | "viewer";
 };
 
 export default function Home({
   businessId,
   businessName,
   industry,
+  role,
 }: DashboardClientProps) {
   // Tracks which workspace section is currently visible.
   const [activeSection, setActiveSection] = useState<
-    "dashboard" | "knowledge"
+    "dashboard" | "conversations" | "knowledge" | "escalations" | "payments"
   >("dashboard");
 
   // Starts the conversation with a greeting personalized to the business.
@@ -93,6 +99,7 @@ export default function Home({
   ]);
 
   const [input, setInput] = useState("");
+  const [conversationId, setConversationId] = useState<string | null>(null);
   const [activities, setActivities] = useState<string[]>([
     "Agent initialized",
     "Waiting for customer request",
@@ -101,11 +108,76 @@ export default function Home({
   const [toolsUsed, setToolsUsed] = useState(0);
   const [escalations, setEscalations] = useState(0);
 
+  async function refreshEscalationCount() {
+    try {
+      const response = await fetch(
+        `/api/escalations?businessId=${encodeURIComponent(businessId)}`,
+        { cache: "no-store" }
+      );
+
+      if (!response.ok) {
+        throw new Error("Unable to load escalation count.");
+      }
+
+      const data: { escalationCount?: number } = await response.json();
+      setEscalations(
+        typeof data.escalationCount === "number" ? data.escalationCount : 0
+      );
+    } catch (error) {
+      console.error("Escalation count refresh failed:", error);
+    }
+  }
+
+  useEffect(() => {
+    void refreshEscalationCount();
+  }, [businessId]);
+
   const [conversationState, setConversationState] =
     useState<AgentConversationState>({
       pendingRefund: false,
       refundOutcomes: [],
     });
+
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function restoreConversation() {
+      try {
+        const response = await fetch(
+          `/api/chat?businessId=${encodeURIComponent(businessId)}`
+        );
+
+        if (!response.ok) {
+          throw new Error("Unable to restore conversation.");
+        }
+
+        const data = await response.json();
+
+        if (cancelled) return;
+
+        if (typeof data.conversationId === "string") {
+          setConversationId(data.conversationId);
+        }
+
+        if (Array.isArray(data.messages) && data.messages.length > 0) {
+          setMessages(data.messages);
+        }
+
+        if (data.conversationState) {
+          setConversationState(data.conversationState);
+        }
+      } catch (error) {
+        console.error("Conversation restoration failed:", error);
+      }
+    }
+
+    void restoreConversation();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [businessId]);
 
   const [listening, setListening] = useState(false);
   const [voiceSupported, setVoiceSupported] = useState(true);
@@ -223,127 +295,14 @@ export default function Home({
 
     setInput("");
 
-    const normalized = question.toLowerCase();
-    const orderMatch = question.match(/ORD-\d+/i);
-    const hasOrderNumber = Boolean(orderMatch);
-
-    const isAcknowledgement =
-      /^(ok|okay|alright|all right|got it|understood|thanks|thank you|great|perfect|cool|sure)[!.?\s]*$/i.test(
-        normalized
-      );
-
-    const isCancellation =
-      /^(cancel|cancel it|never mind|nevermind|forget it|stop)[!.?\s]*$/i.test(
-        normalized
-      );
-
-    const isRefundPolicyQuestion =
-  /\b(refunds?|returns?)\b/i.test(question) &&
-  /\b(policy|policies|polkicy|terms|rules|procedure|offer|offers|provide|provides|accept|accepts|allow|allows|what|explain|describe|tell me|check)\b/i.test(
-    question
-  );
-const isDifferentIntent =
-  isRefundPolicyQuestion ||
-  /\b(subscription|plan|monthly price|upgrade|downgrade|billing|technical|problem|broken|error|troubleshooting|issue|not working|account|verify|verification|identity|access|security|services?|treatments?|products?|packages?|pricing|prices?|costs?|fees?)\b/i.test(
-    question
-  );
-
-    let effectiveQuestion = question;
-
-    let requestState: AgentConversationState = {
+    const effectiveQuestion = question;
+    const requestState: AgentConversationState = {
       ...conversationState,
     };
 
-    if (conversationState.pendingRefund && isAcknowledgement) {
-      const answer =
-        "No problem. I'm still waiting for your order number (for example, ORD-5001) so I can continue with your refund request.";
-
-      setActivities([
-        "Conversation memory retrieved",
-        "Pending request: refund",
-        "Waiting for customer order number",
-      ]);
-
-      setMessages((prev) => [
-        ...prev,
-        { role: "assistant", content: answer },
-      ]);
-
-      speakResponse(answer);
-      return;
-    }
-
-    if (conversationState.pendingRefund && isCancellation) {
-      requestState = {
-        ...conversationState,
-        pendingRefund: false,
-      };
-
-      setConversationState(requestState);
-
-      const answer =
-        "No problem. I've cancelled the pending refund request. No refund was checked or processed.";
-
-      setActivities([
-        "Conversation memory updated",
-        "Pending refund request cancelled",
-      ]);
-
-      setMessages((prev) => [
-        ...prev,
-        { role: "assistant", content: answer },
-      ]);
-
-      speakResponse(answer);
-      return;
-    }
-
-    if (conversationState.pendingRefund && hasOrderNumber) {
-      effectiveQuestion = `I need a refund for ${orderMatch![0]}`;
-
-      setActivities([
-        "Conversation memory retrieved",
-        "Previous intent: refund request",
-        `Order number received: ${orderMatch![0].toUpperCase()}`,
-        "Resuming refund workflow...",
-      ]);
-    } else if (
-      conversationState.pendingRefund &&
-      !isDifferentIntent
-    ) {
-      const answer =
-        "I still need your order number to continue with the refund request. For example, ORD-5001.";
-
-      setActivities([
-        "Conversation memory retrieved",
-        "Pending request: refund",
-        "Order number still required",
-      ]);
-
-      setMessages((prev) => [
-        ...prev,
-        { role: "assistant", content: answer },
-      ]);
-
-      speakResponse(answer);
-      return;
-    } else if (
-      conversationState.pendingRefund &&
-      isDifferentIntent
-    ) {
-      requestState = {
-        ...conversationState,
-        pendingRefund: false,
-      };
-
-      setConversationState(requestState);
-    }
-
     setLoading(true);
 
-    if (!conversationState.pendingRefund || isDifferentIntent) {
-      setActivities(["Connecting to BailTech Connect agent..."]);
-    }
+    setActivities(["Connecting to BailTech Connect agent..."]);
 
     try {
       const response = await fetch("/api/chat", {
@@ -353,7 +312,8 @@ const isDifferentIntent =
         },
         body: JSON.stringify({
           question: effectiveQuestion,
-          conversationState: requestState,
+          businessId,
+          conversationId,
         }),
       });
 
@@ -378,6 +338,10 @@ const isDifferentIntent =
         if (!dataLine) return;
 
         const payload = JSON.parse(dataLine.slice(5).trim());
+
+        if (payload.type === "result" && typeof payload.conversationId === "string") {
+          setConversationId(payload.conversationId);
+        }
 
         if (payload.type === "event") {
           setActivities((prev) => [
@@ -429,7 +393,7 @@ const isDifferentIntent =
       }
 
       if (result.escalated) {
-        setEscalations((prev) => prev + 1);
+        await refreshEscalationCount();
       }
 
       if (result.conversationState) {
@@ -504,9 +468,18 @@ const isDifferentIntent =
               Dashboard
             </button>
 
-            <p className="px-4 py-2 text-slate-400">
+            <button
+              type="button"
+              onClick={() => setActiveSection("conversations")}
+              aria-current={activeSection === "conversations" ? "page" : undefined}
+              className={`w-full rounded-lg px-4 py-3 text-left ${
+                activeSection === "conversations"
+                  ? "bg-blue-600 text-white"
+                  : "text-slate-400 hover:bg-slate-800"
+              }`}
+            >
               Conversations
-            </p>
+            </button>
 
             <button
               type="button"
@@ -520,7 +493,32 @@ const isDifferentIntent =
             >
               Knowledge Base
             </button>
-
+            <button
+              type="button"
+              onClick={() => setActiveSection("escalations")}
+              aria-current={activeSection === "escalations" ? "page" : undefined}
+              className={`w-full rounded-lg px-4 py-3 text-left ${
+                activeSection === "escalations"
+                  ? "bg-blue-600 text-white"
+                  : "text-slate-400 hover:bg-slate-800"
+              }`}
+            >
+              Escalations
+            </button>
+            {(role === "owner" || role === "admin") && (
+              <button
+                type="button"
+                onClick={() => setActiveSection("payments")}
+                aria-current={activeSection === "payments" ? "page" : undefined}
+                className={`w-full rounded-lg px-4 py-3 text-left ${
+                  activeSection === "payments"
+                    ? "bg-blue-600 text-white"
+                    : "text-slate-400 hover:bg-slate-800"
+                }`}
+              >
+                Payment Integrations
+              </button>
+            )}
             <p className="px-4 py-2 text-slate-400">
               Agent Activity
             </p>
@@ -556,8 +554,15 @@ const isDifferentIntent =
             </span>
           </header>
 
-          {activeSection === "knowledge" ? (
+          {activeSection === "conversations" ? (
+            <ConversationsClient businessId={businessId} />
+          ) : activeSection === "knowledge" ? (
             <KnowledgeBaseClient businessId={businessId} />
+          ) : activeSection === "escalations" ? (
+            <EscalationsClient businessId={businessId} />
+          ) : activeSection === "payments" &&
+            (role === "owner" || role === "admin") ? (
+            <PaymentIntegrationsClient businessId={businessId} />
           ) : (
             <div className="grid flex-1 gap-6 p-6 lg:grid-cols-3">
               <div className="flex min-h-[600px] flex-col rounded-2xl border border-slate-800 bg-slate-900 lg:col-span-2">

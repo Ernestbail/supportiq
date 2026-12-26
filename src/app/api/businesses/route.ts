@@ -36,35 +36,7 @@ export async function POST(request: Request) {
     );
   }
 
-  // 2. Inspect verified JWT claims for authorization diagnostics.
-  const { data: verifiedToken, error: claimsError } =
-    await supabase.auth.getClaims();
-
-  const jwtSubject =
-    typeof verifiedToken?.claims?.sub === "string"
-      ? verifiedToken.claims.sub
-      : null;
-
-  const jwtRole =
-    typeof verifiedToken?.claims?.role === "string"
-      ? verifiedToken.claims.role
-      : null;
-
-  const authDiagnostics = {
-    userId: user.id,
-    jwtSubject,
-    jwtRole,
-    claimsError: claimsError?.message ?? null,
-    identityMatches: jwtSubject === user.id,
-  };
-
-  // 3. Inspect the authentication context seen by PostgreSQL.
-  const {
-    data: databaseAuthContext,
-    error: databaseAuthError,
-  } = await supabase.rpc("debug_auth_context");
-
-  // 4. Parse and validate the request body.
+  // 2. Parse and validate the request body.
   let body: unknown;
 
   try {
@@ -169,9 +141,6 @@ export async function POST(request: Request) {
       message: insertError.message,
       details: insertError.details,
       hint: insertError.hint,
-      authDiagnostics,
-      databaseAuthContext,
-      databaseAuthError: databaseAuthError?.message ?? null,
     });
 
     if (insertError.code === "23505") {
@@ -182,23 +151,7 @@ export async function POST(request: Request) {
     }
 
     return NextResponse.json(
-      {
-        error: "Unable to create your business workspace.",
-        ...(process.env.NODE_ENV === "development"
-          ? {
-              diagnostic: {
-                code: insertError.code,
-                message: insertError.message,
-                details: insertError.details,
-                hint: insertError.hint,
-                authentication: authDiagnostics,
-                databaseAuthentication: databaseAuthContext,
-                databaseAuthError:
-                  databaseAuthError?.message ?? null,
-              },
-            }
-          : {}),
-      },
+      { error: "Unable to create your business workspace." },
       { status: 500 }
     );
   }

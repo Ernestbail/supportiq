@@ -25,7 +25,7 @@ async function DashboardContent() {
   // Step 2: Find the user's business membership.
   const { data: membership, error: membershipError } = await supabase
     .from("business_members")
-    .select("business_id")
+    .select("business_id, role")
     .eq("user_id", user.id)
     .maybeSingle();
 
@@ -56,6 +56,7 @@ async function DashboardContent() {
       businessId={membership.business_id}
       businessName={business.name}
       industry={business.industry}
+      role={membership.role}
     />
   );
 }
