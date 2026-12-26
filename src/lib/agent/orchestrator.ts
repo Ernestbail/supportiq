@@ -77,6 +77,7 @@ export type AgentOptions = {
 getActiveRefundPolicy?: typeof getActiveRefundPolicy;
   getActiveWorkflow?: typeof getActiveWorkflow;
   getRefundAvailability?: typeof getRefundAvailability;
+  escalateToHuman?: typeof escalateToHuman;
 };
 
 export async function runSupportAgent(
@@ -105,6 +106,7 @@ export async function runSupportAgent(
     options.getActiveWorkflow ?? getActiveWorkflow;
   const retrieveRefundAvailability =
     options.getRefundAvailability ?? getRefundAvailability;
+  const createEscalation = options.escalateToHuman ?? escalateToHuman;
   const events: AgentEvent[] = [];
   let toolsUsed = 0;
 
@@ -158,65 +160,104 @@ export async function runSupportAgent(
     ) || (currentState.pendingRefund && Boolean(orderId)));
 
 
-  // Refund requests must be checked against the business-level setting
-  // before asking for an order number or attempting any order validation.
+  // Handle individual refund requests before any simulated order processing.
   if (isRefund) {
-    let refundAvailabilityEnabled = false;
-    let refundAvailabilityStatus = "error";
-
-    try {
-      const availability = await retrieveRefundAvailability(businessId);
-      refundAvailabilityStatus = availability.status;
-      refundAvailabilityEnabled = availability.status === "enabled";
-    } catch {
-      // Fail closed when the settings lookup is unavailable.
-      refundAvailabilityEnabled = false;
-    }
-
-    if (!refundAvailabilityEnabled) {
-      const reason =
-        "SupportIQ doesn't have enough information to determine the refund options.";
-
-      addEvent("Refund availability is not confirmed; referring to human support");
+    const referRefundToHuman = async (
+      customerMessage: string,
+      internalReason: string
+    ) => {
+      addEvent(internalReason);
+      addEvent("Referring refund request to human support");
 
       toolsUsed++;
-      const escalation = await escalateToHuman(
+      const escalation = await createEscalation(
         businessId,
         conversationId,
         "refund_dispute",
-        `Refund request could not proceed because business refund availability was ${refundAvailabilityStatus}. Customer message: ${question}`
+        `${internalReason}. ${customerMessage}`
       );
-
-      const outcome: RefundOutcome | undefined = orderId
-        ? {
-            orderId,
-            status: "pending_review",
-            reason,
-            escalated: escalation.success,
-            escalationCreated: escalation.success,
-          }
-        : undefined;
 
       return {
         answer: escalation.success
-          ? `${reason} I've referred your request to human support. No refund has been approved or issued.`
-          : `${reason} I couldn't create a human support request. Please contact the business directly. No refund has been approved or issued.`,
+          ? `${customerMessage} I've referred your request to human support. No refund has been approved or issued.`
+          : `${customerMessage} I couldn't create a human support request. Please contact the business directly. No refund has been approved or issued.`,
         events,
         escalated: escalation.success,
         toolsUsed,
         conversationState: {
+          ...currentState,
           pendingRefund: false,
-          refundOutcomes: outcome
-            ? [
-                ...currentState.refundOutcomes.filter(
-                  (item) => item.orderId !== orderId
-                ),
-                outcome,
-              ]
-            : currentState.refundOutcomes,
         },
       };
+    };
+
+    let availabilityStatus = "error";
+
+    try {
+      const availability = await retrieveRefundAvailability(businessId);
+      availabilityStatus = availability.status;
+    } catch {
+      availabilityStatus = "error";
     }
+
+    if (availabilityStatus === "disabled") {
+      return referRefundToHuman(
+        "This business's current settings indicate that it does not offer refunds. If you believe your situation deserves an exception, human support can review your request.",
+        "Business refund availability is explicitly disabled"
+      );
+    }
+
+    if (availabilityStatus !== "enabled") {
+      return referRefundToHuman(
+        "SupportIQ doesn't have enough information to determine the refund options.",
+        `Refund availability could not be confirmed (${availabilityStatus})`
+      );
+    }
+
+    addEvent("Refund availability is enabled");
+    addEvent("Retrieving the active business refund policy");
+
+    let activeRefundPolicy:
+      | Awaited<ReturnType<typeof retrieveActiveRefundPolicy>>
+      | null = null;
+
+    try {
+      activeRefundPolicy = await retrieveActiveRefundPolicy(businessId);
+    } catch {
+      activeRefundPolicy = null;
+    }
+
+    if (!activeRefundPolicy || activeRefundPolicy.status !== "found") {
+      const policyStatus = activeRefundPolicy?.status ?? "unavailable";
+
+      return referRefundToHuman(
+        "SupportIQ doesn't have enough information to determine the refund options.",
+        `The active business refund policy could not be safely determined (${policyStatus})`
+      );
+    }
+
+    const policyContent = activeRefundPolicy.policy.content;
+
+    // Restrictive policy language requires human review; it is not an
+    // automatic decision about an individual customer's circumstances.
+    const restrictiveRefundPolicy =
+      /\bno refunds?\b|\bnon[- ]refundable\b|\ball sales are final\b|\brefunds? (?:are|will be) not (?:allowed|accepted|available)\b/i.test(
+        policyContent
+      );
+
+    if (restrictiveRefundPolicy) {
+      return referRefundToHuman(
+        "The active business refund policy contains restrictive terms. A human representative can review your individual circumstances.",
+        `Restrictive business refund policy requires review. Policy: ${policyContent}`
+      );
+    }
+
+    // A permissive policy does not establish customer identity or prove
+    // that an order exists. Do not use simulated order/refund records.
+    return referRefundToHuman(
+      "I can't securely access customer or order records from the information provided in this chat.",
+      "Customer identity verification is required before an individual refund request can be evaluated"
+    );
   }
 
   // Distinguish questions about the business's offerings from questions

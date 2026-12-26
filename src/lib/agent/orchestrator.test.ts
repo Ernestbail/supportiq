@@ -76,3 +76,153 @@ describe("Support agent conversation handling", () => {
     expect(options.searchBusinessDocuments).not.toHaveBeenCalled();
   });
 });
+
+
+describe("Refund request safeguards", () => {
+  const makeRefundOptions = (
+    availabilityStatus: "enabled" | "disabled" | "missing" | "invalid",
+    policyContent = "Refund requests may be reviewed by our support team."
+  ) => {
+    const getActiveRefundPolicy = vi.fn(async () => ({
+      status: "found" as const,
+      policy: {
+          itemId: "test-policy-item",
+          versionId: "test-policy-version",
+          versionNumber: 1,
+          title: "Business Refund Policy",
+          content: policyContent,
+        },
+    }));
+
+    const getRefundAvailability = vi.fn(async () => ({
+      status: availabilityStatus,
+    }));
+
+    const escalateToHuman = vi.fn(async () => ({
+      success: true as const,
+      created: true,
+      escalation: {
+        id: "test-escalation-id",
+        business_id: "test-business-id",
+        conversation_id: "test-conversation-id",
+        reason: "refund_dispute",
+        details: "Test escalation",
+        status: "pending" as const,
+        created_at: "2026-01-01T00:00:00.000Z",
+      },
+    }));
+
+    return {
+      ...options,
+      getRefundAvailability,
+      getActiveRefundPolicy,
+      escalateToHuman,
+    };
+  };
+
+  it("explains when the business explicitly disables refunds", async () => {
+    const refundOptions = makeRefundOptions("disabled");
+
+    const result = await runSupportAgent(
+      "I need a refund",
+      refundOptions
+    );
+
+    expect(result.answer).toContain("does not offer refunds");
+    expect(result.answer).toContain("No refund has been approved or issued");
+    expect(result.escalated).toBe(true);
+    expect(refundOptions.getActiveRefundPolicy).not.toHaveBeenCalled();
+    expect(refundOptions.escalateToHuman).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses insufficient-information wording when availability is missing", async () => {
+    const refundOptions = makeRefundOptions("missing");
+
+    const result = await runSupportAgent(
+      "I need a refund",
+      refundOptions
+    );
+
+    expect(result.answer).toContain(
+      "doesn't have enough information to determine the refund options"
+    );
+    expect(result.escalated).toBe(true);
+    expect(refundOptions.getActiveRefundPolicy).not.toHaveBeenCalled();
+    expect(refundOptions.escalateToHuman).toHaveBeenCalledTimes(1);
+  });
+
+  it("escalates restrictive policy language for human review", async () => {
+    const refundOptions = makeRefundOptions(
+      "enabled",
+      "All sales are final. No refunds."
+    );
+
+    const result = await runSupportAgent(
+      "I need a refund",
+      refundOptions
+    );
+
+    expect(result.answer).toContain("restrictive terms");
+    expect(result.answer).toContain("No refund has been approved or issued");
+    expect(result.escalated).toBe(true);
+    expect(refundOptions.getActiveRefundPolicy).toHaveBeenCalledTimes(1);
+    expect(refundOptions.escalateToHuman).toHaveBeenCalledTimes(1);
+  });
+
+  it("requires human identity verification even when policy permits review", async () => {
+    const refundOptions = makeRefundOptions(
+      "enabled",
+      "Refund requests may be considered after review."
+    );
+
+    const result = await runSupportAgent(
+      "I need a refund",
+      refundOptions
+    );
+
+    expect(result.answer).toContain(
+      "can't securely access customer or order records"
+    );
+    expect(result.answer).toContain("No refund has been approved or issued");
+    expect(result.escalated).toBe(true);
+    expect(refundOptions.getActiveRefundPolicy).toHaveBeenCalledTimes(1);
+    expect(refundOptions.escalateToHuman).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails safely when refund availability cannot be retrieved", async () => {
+    const refundOptions = makeRefundOptions("enabled");
+    refundOptions.getRefundAvailability.mockRejectedValueOnce(
+      new Error("Settings lookup unavailable")
+    );
+
+    const result = await runSupportAgent(
+      "I need a refund",
+      refundOptions
+    );
+
+    expect(result.answer).toContain(
+      "doesn't have enough information to determine the refund options"
+    );
+    expect(result.escalated).toBe(true);
+    expect(refundOptions.getActiveRefundPolicy).not.toHaveBeenCalled();
+    expect(refundOptions.escalateToHuman).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails safely when the active refund policy cannot be retrieved", async () => {
+    const refundOptions = makeRefundOptions("enabled");
+    refundOptions.getActiveRefundPolicy.mockRejectedValueOnce(
+      new Error("Policy lookup unavailable")
+    );
+
+    const result = await runSupportAgent(
+      "I need a refund",
+      refundOptions
+    );
+
+    expect(result.answer).toContain(
+      "doesn't have enough information to determine the refund options"
+    );
+    expect(result.escalated).toBe(true);
+    expect(refundOptions.escalateToHuman).toHaveBeenCalledTimes(1);
+  });
+});
